@@ -33,14 +33,18 @@ set(engine "${CMAKE_CURRENT_SOURCE_DIR}/../engine")
 set(firmware "${CMAKE_CURRENT_SOURCE_DIR}/../firmware/snow_command_stream_be.bin")
 set(split "${CMAKE_CURRENT_BINARY_DIR}/split")
 set(units 16)
+set(hot_pages 2 5 4 1 8 681 6 690 0 635 7 10 3 689)
 math(EXPR last "${units} - 1")
 set(parts "${split}/dispatch.c")
+foreach(page IN LISTS hot_pages)
+    list(APPEND parts "${split}/hot_${page}.c")
+endforeach()
 foreach(i RANGE 0 ${last})
     list(APPEND parts "${split}/part_${i}.c")
 endforeach()
 add_custom_command(OUTPUT ${parts}
-    COMMAND "${node}" "${CMAKE_CURRENT_SOURCE_DIR}/split.mjs" "${engine}/snow.c" "${split}" ${units}
-    DEPENDS "${engine}/snow.c" "${CMAKE_CURRENT_SOURCE_DIR}/split.mjs"
+    COMMAND "${node}" "${CMAKE_CURRENT_SOURCE_DIR}/split.mjs" "${engine}/snow.c" "${split}" ${units} ${hot_pages}
+    DEPENDS "${engine}/snow.c" "${engine}/dsp_runtime.c" "${CMAKE_CURRENT_SOURCE_DIR}/split.mjs"
     VERBATIM
 )
 add_executable(test test.c ${parts}

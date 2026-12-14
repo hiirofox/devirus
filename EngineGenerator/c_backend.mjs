@@ -374,17 +374,21 @@ export function emitC(cfg, symbol) {
         'void SnowChargeRep(SnowAotState *state, uint32_t count);',
         'uint32_t SnowBeginRun(SnowAotState *state, uint32_t budget);',
         '',
-        `static int ${symbol}WriteBlocked(SnowAotState *state, uint32_t address) {`,
         ...(() => {
             const dataWords = new Set(cfg.instructions
                 .filter(i => i.mnemonic === 'UNKNOWN' || i.mnemonic === 'dc' || (!i.operation && i.length === 0))
                 .map(i => i.pc));
-            return cfg.instructions.some(i => i.pc >= SNOW_EXTERNAL_BASE) || cfg.extensionWords.some(pc => pc >= SNOW_EXTERNAL_BASE) ? [
-            `    switch (address) {`,
-            ...[...new Set([...labels, ...cfg.extensionWords])].filter(pc => pc >= SNOW_EXTERNAL_BASE && !dataWords.has(pc)).map(pc => `    case ${pc}u: return SnowCodeWriteProtected(state, address);`),
-            `    default: return address == UINT32_MAX;`,
-            `    }`
-        ] : [`    (void)state; return address == UINT32_MAX;`];
+            const addresses = [...labels, ...cfg.extensionWords].filter(pc => pc >= SNOW_EXTERNAL_BASE && !dataWords.has(pc));
+            const base = addresses.reduce((a, b) => Math.min(a, b), 0xffffffff);
+            const span = addresses.reduce((a, b) => Math.max(a, b), base) - base;
+            const mask = new Uint32Array((span >>> 5) + 1);
+            for (const pc of addresses) mask[(pc - base) >>> 5] |= 1 << ((pc - base) & 31);
+            return [
+                `static const uint32_t ${symbol}WriteMask[] = {${Array.from(mask, n => n + "u").join(",")}};`,
+                `static inline int ${symbol}WriteBlocked(SnowAotState *state, uint32_t address) {`,
+                `    uint32_t i = address - ${base}u;`,
+                `    return address == UINT32_MAX || (i <= ${span}u && (${symbol}WriteMask[i >> 5] & (1u << (i & 31))) && SnowCodeWriteProtected(state, address));`
+            ];
         })(),
         `}`,
         ``,
