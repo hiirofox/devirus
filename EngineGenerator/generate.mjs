@@ -111,6 +111,15 @@ observedTargets.push(
     { callSite: 0x550a6, target: 0x550f1 },
 );
 observedTargets.push({ callSite: 0x54be8, target: 0x57d74 });
+
+const observedIndirectJump = decode(readProgram, 0x1690);
+if (observedIndirectJump.mnemonic === 'JMP' &&
+    observedIndirectJump.flow === 'indirect-jump' &&
+    observedIndirectJump.operation === 'indirect' &&
+    readProgram(0x1692) !== undefined) {
+    observedTargets.push({ callSite: 0x1690, target: 0x1692 });
+}
+
 for (let desc = 0x40001; desc < 0x5fffd; desc++) {
     const f0 = memory.X[desc];
     const f1 = memory.X[desc + 1];

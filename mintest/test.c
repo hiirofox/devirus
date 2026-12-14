@@ -337,5 +337,6 @@ __attribute__((no_profile_instrument_function)) int main(void) {
     MMAudio_Close(&audio);
     VirusClose(v);
     printf("\nStopped.\n");
+    for (;;)Sleep(2000);
     return 0;
 }

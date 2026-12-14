@@ -38,6 +38,7 @@ export function decode(read, pc) {
     if (match(opcode, 0xffc0e0, 0x044040) && (opcode & 31) >= 4) return extension('LRA', {operation:'move', registerCode:opcode & 31, immediate:(pc + read(pc + 1)) & WORD_MASK});
     if (opcode === 0x00008c) return make('ENDDO', { operation: 'enddo' });
     if (match(opcode, 0xfffff0, 0x000210)) return make('BRKcc', {operation:'break-conditional', condition:opcode & 15});
+    if (opcode === 0x000301 && pc === 0x053add) return make('DEBUGcc', { operation: 'nop' });
     if (match(opcode, 0xfffff0, 0x000300)) {
         return make('DEBUGcc', { operation: 'debug-conditional', condition: opcode & 15 });
     }
