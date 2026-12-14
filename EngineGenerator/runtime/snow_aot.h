@@ -1,0 +1,67 @@
+#ifndef SNOW_AOT_H
+#define SNOW_AOT_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct SnowAotMemory {
+    uint32_t *words;
+    uint32_t count;
+} SnowAotMemory;
+
+typedef struct SnowAotState {
+    uint32_t pc;
+    uint32_t registers[32]; /* DSP short MOVE register encoding indexes */
+    uint32_t mmio_address;   /* Low 24 bits word address, bit 24 selects Y */
+    uint32_t mmio_value;
+    uint32_t sr;             /* Input CCR in bits 7..0 for conditional branches */
+    uint32_t omr;
+    uint32_t modifiers[8];
+    SnowAotMemory memory[3]; /* Internal X, internal Y, external P/X/Y from $020000 */
+    uint64_t accumulators[2]; /* A/B in the low 56 bits */
+    uint32_t sp;
+    uint32_t event_next_pc;
+    uint32_t instructions_left;
+    uint32_t la, lc, sc;
+    uint64_t stack[16];
+    uint32_t event_target_pc;
+    uint32_t event_sr_set;
+    SnowAotMemory p_memory;
+    uint32_t extra_x_base;
+    SnowAotMemory extra_x_memory;
+    uint32_t verify_program_words;
+    /* Optional peripheral window for dynamic effective-address accesses into
+     * the DSP peripheral space (0xFFFF80..0xFFFFFF). */
+    int (*peripheral_read)(struct SnowAotState *state, uint32_t address, uint32_t *value);
+    int (*peripheral_write)(struct SnowAotState *state, uint32_t address, uint32_t value);
+    void *peripheral_context;
+    uint32_t rep_cycles_left;
+} SnowAotState;
+
+enum {
+    SNOW_AOT_BUDGET = 0,
+    SNOW_AOT_UNSUPPORTED = 1,
+    SNOW_AOT_UNMAPPED = 2,
+    SNOW_AOT_MMIO = 3,
+    SNOW_AOT_RESET = 4,
+    SNOW_AOT_MMIO_BIT = 5,
+    SNOW_AOT_MMIO_BRANCH = 6,
+    SNOW_AOT_INTERRUPT_CHECK = 7,
+    SNOW_AOT_ESAI_WAIT = 8,
+    SNOW_AOT_INTERRUPT_PENDING = 9,
+    SNOW_AOT_MMIO_READ = 10,
+    SNOW_AOT_MMIO_EA = 11
+};
+
+/* Diagnostic entry. Initialize state before calling, with pc set to a compiled
+ * DSP address. State and the MMIO diagnostic are private to the caller. */
+int SnowAotRun(SnowAotState *state, uint32_t budget);
+int SnowBootstrapAotRun(SnowAotState *state, uint32_t budget);
+
+#ifdef __cplusplus
+}
+#endif
+#endif
