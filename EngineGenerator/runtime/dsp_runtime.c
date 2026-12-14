@@ -168,11 +168,11 @@ uint32_t SnowDisplacedAddress(SnowAotState *state, uint32_t address_reg, int32_t
 static uint32_t *data_cell(SnowAotState *state, uint32_t space, uint32_t address) {
     uint32_t *result = 0;
     if (address >= 0x100000) {
-        uint32_t index = address - state->extra_x_base;
+        uint32_t index = address >= 0xfc0000 ? 0x1000 + address - 0xfc0000 : address - state->extra_x_base;
         SnowAotMemory *view = &state->extra_x_memory;
         /* The high external bank at extra_x_base is shared by the X and Y
          * buses, matching the bridged external memory of the DSP56367. */
-        result = space <= 1 && address < 0xffff80 && view->words && index < view->count ? &view->words[index] : 0;
+        result = space <= 1 && address < 0xffff80 && (address >= 0xfc0000 || index < 0x1000) && view->words && index < view->count ? &view->words[index] : 0;
     } else if (address >= 0x020000) {
         uint32_t index = address - 0x020000;
         result = state->memory[2].words && index < state->memory[2].count ? &state->memory[2].words[index] : 0;
@@ -435,7 +435,12 @@ uint32_t SnowEaAddress(SnowAotState *state, uint32_t ea, uint32_t *next_rn_out) 
     else if (mode == 3) delta = 1;
     else if (mode != 4) return UINT32_MAX;
 
-    uint32_t updated = displaced_address(base, modifier, delta);
+    uint32_t updated;
+    if (!modifier && mode <= 1) {
+        uint32_t rev = __builtin_bitreverse32(base);
+        uint32_t step = __builtin_bitreverse32(state->registers[24 + rn] & WORD_MASK);
+        updated = __builtin_bitreverse32(mode ? rev + step : rev - step);
+    } else updated = displaced_address(base, modifier, delta);
     if (updated == UINT32_MAX) return UINT32_MAX;
     if (mode == 5) {
         if (next_rn_out) *next_rn_out = base;

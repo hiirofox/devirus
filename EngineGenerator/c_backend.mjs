@@ -247,7 +247,8 @@ function emitAluC(lines, id, alu) {
         );
         return;
     }
-    if (alu === 0x10 || alu === 0x18 || alu === 0x14 || alu === 0x1c || alu === 0x05 || alu === 0x0d) {
+    if (alu === 0x10 || alu === 0x18 || alu === 0x14 || alu === 0x1c || alu === 0x05 || alu === 0x0d || (alu & 0xf7) === 0x16) {
+        const subl = (alu & 0xf7) === 0x16;
         const isCmp = alu === 0x05 || alu === 0x0d;
         const d = (alu >>> 3) & 1;
         const s = 1 - d;
@@ -257,10 +258,12 @@ function emitAluC(lines, id, alu) {
             `    uint64_t as56_${id} = state->accumulators[${s}] & UINT64_C(0x00ffffffffffffff);`,
             `    int64_t ads_${id} = ${signExtend(`ad56_${id}`, 56)};`,
             `    int64_t ass_${id} = ${signExtend(`as56_${id}`, 56)};`,
-            `    int64_t asum_${id} = ads_${id} ${isSub ? '-' : '+'} ass_${id};`
+            `    int64_t asum_${id} = ${subl ? '2 * ' : ''}ads_${id} ${isSub ? '-' : '+'} ass_${id};`
         );
         emitAccFlagsC(lines, id, 'state->sr', `asum_${id}`, true);
-        if (isSub) {
+        if (subl) {
+            lines.push(`    newsr_${id} = (newsr_${id} & ~67u) | (state->sr & 64u) | (uint32_t)(((ad56_${id} ^ accout_${id}) >> 54) & 2u) | (accout_${id} > ad56_${id});`);
+        } else if (isSub) {
             lines.push(`    if (ad56_${id} < as56_${id}) newsr_${id} |= 1u;`);
         } else {
             lines.push(`    if (accout_${id} < ad56_${id}) newsr_${id} |= 1u;`);
@@ -749,8 +752,10 @@ export function emitC(cfg, symbol) {
                     `    if (!state->memory[${view}].words || state->memory[${view}].count <= ${index}u) goto unmapped;`,
                     `    uint32_t *cell_${id} = &state->memory[${view}].words[${index}u];`
                 );
-                if (i.mac) emitMacC(lines, i);
-                else if (i.alu) emitAluC(lines, id, i.alu);
+                if (access === 'read') {
+                    if (i.mac) emitMacC(lines, i);
+                    else if (i.alu) emitAluC(lines, id, i.alu);
+                }
                 if (i.registerCode >= 8 && i.registerCode <= 13) {
                     const shift = i.registerCode < 10 ? 0 : i.registerCode < 12 ? 48 : 24;
                     const width = shift === 48 ? 8 : 24;
@@ -783,6 +788,10 @@ export function emitC(cfg, symbol) {
                     } else {
                         lines.push(`    *cell_${id} = state->registers[${i.registerCode}] & 0xffffffu;`);
                     }
+                }
+                if (access === 'write') {
+                    if (i.mac) emitMacC(lines, i);
+                    else if (i.alu) emitAluC(lines, id, i.alu);
                 }
             }
         }
@@ -1012,14 +1021,9 @@ export function emitC(cfg, symbol) {
         if (i.operation === 'agu-update') {
             if (i.mac) emitMacC(lines, i);
             else if (i.alu) emitAluC(lines, id, i.alu);
-            let dispExpr = i.mode === 2 ? '-1' : '1';
-            if (i.mode < 2) {
-                lines.push(`    int32_t off_${id} = ((int32_t)(state->registers[${24 + i.addressRegister}] << 8)) >> 8;`);
-                dispExpr = i.mode === 0 ? `-off_${id}` : `off_${id}`;
-            }
             lines.push(
-                `    uint32_t upd_${id} = SnowDisplacedAddress(state, ${i.addressRegister}, ${dispExpr});`,
-                `    if (upd_${id} == UINT32_MAX) goto unsupported;`,
+                `    uint32_t upd_${id};`,
+                `    if (SnowEaAddress(state, ${i.mode * 8 + i.addressRegister}u, &upd_${id}) == UINT32_MAX) goto unsupported;`,
                 `    state->registers[${16 + i.addressRegister}] = upd_${id};`
             );
         }
@@ -1092,6 +1096,13 @@ export function emitC(cfg, symbol) {
             `    if (state->instructions_left == 0) goto suspend;`,
             `    state->instructions_left--;`
         );
+        if (i.jumpTable) {
+            lines.push('    if (SnowProgramWord(state, ' + id + 'u) != ' + i.opcode + 'u) goto unsupported;',
+                '    switch (SnowProgramWord(state, ' + (Number(id) + 1) + 'u)) {',
+                ...i.jumpTable.map(pc => '    case ' + pc + 'u: goto ' + label(pc) + ';'),
+                '    default: goto unsupported;', '    }', '}');
+            continue;
+        }
         if (id >= SNOW_EXTERNAL_BASE) {
             lines.push(`    if (!SnowVerifyInstruction(state, ${id}u, ${i.opcode}u, ${i.extension === undefined ? 'UINT32_MAX' : `${i.extension}u`})) goto unsupported;`);
         }
@@ -1285,7 +1296,7 @@ export function emitC(cfg, symbol) {
             continue;
         }
         if (emitLinearOpC(i, id)) continue;
-        if (i.operation === 'conditional' || i.operation === 'conditional-call' || i.operation === 'debug-conditional') {
+        if (i.operation === 'conditional' || i.operation === 'conditional-call' || i.operation === 'debug-conditional' || i.operation === 'break-conditional') {
             lines.push(`    uint32_t sr_${id} = state->sr;`, `    uint32_t nv_${id} = sr_${id} ^ (sr_${id} >> 2);`);
             const base = i.condition & 7;
             const invert = i.condition >= 8;
@@ -1300,7 +1311,9 @@ export function emitC(cfg, symbol) {
             else condExpr = `((nv_${id} & 2u) | (sr_${id} & 4u)) == 0`;
             if (invert) condExpr = `!(${condExpr})`;
             const [taken, untaken] = i.successors;
-            if (i.operation === 'debug-conditional') {
+            if (i.operation === 'break-conditional') {
+                lines.push(`    if (${condExpr}) {`, '        uint32_t after = (state->la + 1) & 0xffffffu;', '        if (SnowEndDo(state)) goto unsupported;', '        state->pc = after;', '        goto dispatch;', `    } else goto ${label(taken)};`, '}');
+            } else if (i.operation === 'debug-conditional') {
                 lines.push(`    if (${condExpr}) goto unsupported;`, `    goto ${label(taken)};`, '}');
             } else if (i.operation === 'conditional-call') {
                 lines.push(

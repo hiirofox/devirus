@@ -2,15 +2,19 @@
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <mmsystem.h>
+#include <avrt.h>
 #include <stdint.h>
 #include <stdio.h>
+#include <stdarg.h>
 #include <stdlib.h>
 #include <math.h>
 #include <string.h>
 #include "virus_abi.h"
+#include "virus_presets.h"
 #pragma comment(lib,"winmm.lib")
 
 #define AUDIO_BUFFERS 4
+#define BLOCK_FRAMES 441
 #define MIDI_VELOCITY 100
 
 typedef struct {
@@ -27,9 +31,36 @@ typedef struct {
     int innerbufsize;
     int next;
     int initialized;
+    int started;
+    unsigned drains;
 } MMAudio;
 
-static MMAudio mmaudio;
+static char lines[128][192];
+static volatile LONG head, tail, stopping;
+static void LogLine(const char *format, ...) {
+    LONG pos = head;
+    if ((pos + 1) % 128 == InterlockedCompareExchange(&tail, 0, 0)) return;
+    va_list args;
+    va_start(args, format);
+    vsnprintf(lines[pos], sizeof(lines[pos]), format, args);
+    va_end(args);
+    InterlockedExchange(&head, (pos + 1) % 128);
+}
+
+static DWORD WINAPI Logger(void *arg) {
+    (void)arg;
+    for (;;) {
+        LONG pos = tail;
+        if (pos == InterlockedCompareExchange(&head, 0, 0)) {
+            if (InterlockedCompareExchange(&stopping, 0, 0)) return 0;
+            Sleep(20);
+            continue;
+        }
+        fputs(lines[pos], stdout);
+        fflush(stdout);
+        InterlockedExchange(&tail, (pos + 1) % 128);
+    }
+}
 
 void MMAudio_Close(MMAudio* a);
 int MMAudio_Init(MMAudio* a, int samplerate, int innerbufsize) {
@@ -68,6 +99,10 @@ int MMAudio_Init(MMAudio* a, int samplerate, int innerbufsize) {
             return 0;
         }
     }
+    if (waveOutPause(a->wave) != MMSYSERR_NOERROR) {
+        MMAudio_Close(a);
+        return 0;
+    }
     a->initialized = 1;
     return 1;
 }
@@ -91,6 +126,7 @@ int MMAudio_PlayAudio(MMAudio* a, float* bufl, float* bufr, int numSamples) {
     }
     b->hdr.dwBufferLength = numSamples * 4;
     b->hdr.dwFlags &= ~WHDR_DONE;
+    if (a->started && (a->buffers[(a->next + AUDIO_BUFFERS - 1) % AUDIO_BUFFERS].hdr.dwFlags & WHDR_DONE)) a->drains++;
     MMRESULT rc = waveOutWrite(a->wave, &b->hdr, sizeof(WAVEHDR));
     if (rc != MMSYSERR_NOERROR) {
         printf("waveOutWrite error=%u\n", rc);
@@ -98,6 +134,10 @@ int MMAudio_PlayAudio(MMAudio* a, float* bufl, float* bufr, int numSamples) {
     }
     b->busy = 1;
     a->next = (a->next + 1) % AUDIO_BUFFERS;
+    if (!a->started && !a->next) {
+        if (waveOutRestart(a->wave) != MMSYSERR_NOERROR) return 0;
+        a->started = 1;
+    }
     return 1;
 }
 
@@ -134,9 +174,8 @@ static DWORD rms_time = 0;
 static void VirusMidi(VirusInstance* v, int note, int on) {
     unsigned char msg[3] = { (unsigned char)(on ? 0x90 : 0x80),(unsigned char)note,(unsigned char)(on ? MIDI_VELOCITY : 0) };
     int rc = VirusProcessMidi(v, msg, 3);
-    if (rc != VIRUS_OK) printf("\nMIDI error=%d note=%d\n", rc, note);
-    else printf("\nNote %s %d velocity=%u\n", on ? "On" : "Off", note, (unsigned)msg[2]);
-    fflush(stdout);
+    if (rc != VIRUS_OK) LogLine("\nMIDI error=%d note=%d\n", rc, note);
+    else LogLine("\nNote %s %d velocity=%u\n", on ? "On" : "Off", note, (unsigned)msg[2]);
 }
 
 static void CatchKeyboard(VirusInstance* v, Key* keys, int count) {
@@ -164,24 +203,31 @@ static void ReleaseKeyboard(VirusInstance* v, Key* keys, int count) {
     }
 }
 
-static void PrintRMS(void) {
+static int SelectPreset(VirusInstance *v, int index) {
+    const VirusPreset *p = &virus_presets[index];
+    int rc = VirusLoadParams(v, p->data, p->size);
+    if (rc == VIRUS_OK) LogLine("\n[%d/%d] %s  %s / %s  (%s %c%03u)\n", index + 1, VIRUS_PRESET_COUNT, p->name, p->category1, p->category2, p->model, 'A' + p->bank, (unsigned)p->program);
+    else LogLine("\nPreset load failed: %s (%d)\n", p->name, rc);
+    return rc;
+}
+
+static void PrintRMS(unsigned drains) {
     DWORD now = GetTickCount();
     if (now - rms_time < 500) return;
     rms_time = now;
     double rms = rms_count ? sqrt(rms_sum / (2.0 * rms_count)) : 0;
     double db = rms > 0 ? 20 * log10(rms) : -INFINITY;
-    printf("\rRMS=%0.6f dBFS=%7.2f Peak=%0.6f Samples=%llu   ", rms, db, rms_peak, (unsigned long long)rms_count);
-    fflush(stdout);
+    LogLine("\rRMS=%0.6f dBFS=%7.2f Peak=%0.6f Samples=%llu QueueEmpty=%u   ", rms, db, rms_peak, (unsigned long long)rms_count, drains);
     rms_sum = 0;
     rms_peak = 0;
     rms_count = 0;
 }
 
-int main(void) {
+__attribute__((no_profile_instrument_function)) int main(void) {
     VirusConfig cfg = { 0 };
     cfg.abi_version = VIRUS_ABI_VERSION;
     cfg.sample_rate = 44100;
-    cfg.max_block_frames = 256;
+    cfg.max_block_frames = BLOCK_FRAMES;
     char path[MAX_PATH];
     DWORD len = GetModuleFileNameA(NULL, path, MAX_PATH);
     if (!len || len >= MAX_PATH) return 1;
@@ -194,8 +240,23 @@ int main(void) {
         return 1;
     }
 
+#ifdef SNOW_TRAIN
+    float l[BLOCK_FRAMES], r[BLOCK_FRAMES];
+    int failed = 0;
+    for (int n = 1; n <= 16 && !failed; n *= 2) {
+        for (int on = 1; on >= 0 && !failed; --on) {
+            for (int i = 0; i < n; ++i) {
+                unsigned char msg[] = { on ? 0x90 : 0x80, 48 + i, on ? 100 : 0 };
+                if (VirusProcessMidi(v, msg, 3) != VIRUS_OK) failed = 1;
+            }
+            for (int i = 0; i < (on ? 128 : 64) && !failed; ++i) failed = VirusProcessBlock(v, l, r, BLOCK_FRAMES) != VIRUS_OK;
+        }
+    }
+    VirusClose(v);
+    return failed;
+#endif
     MMAudio audio;
-    if (!MMAudio_Init(&audio, 44100, 256)) {
+    if (!MMAudio_Init(&audio, 44100, BLOCK_FRAMES)) {
         printf("MMAudio Init failed\n");
         VirusClose(v);
         return 1;
@@ -209,24 +270,45 @@ int main(void) {
     for (int i = 0; i < 18; i++) keys[nk++] = (Key){ k4[i],60 + i,0 };
     for (int i = 0; i < nk; i++) GetAsyncKeyState(keys[i].vk);
 
-    float left[256], right[256];
+    float left[BLOCK_FRAMES], right[BLOCK_FRAMES];
     printf("C3: z s x d c v g b h n j m , l . ; /\n");
     printf("C4: q 2 w 3 e r 5 t 6 y 7 u i 9 o 0 p [\n");
-    printf("ESC to exit.\n");
+    printf("Up / Down: previous / next preset. ESC to exit.\n");
 
+    HANDLE logger = CreateThread(NULL, 0, Logger, NULL, 0, NULL);
+    if (!logger) {
+        MMAudio_Close(&audio);
+        VirusClose(v);
+        return 1;
+    }
+    DWORD task = 0;
+    HANDLE mmcss = AvSetMmThreadCharacteristicsW(L"Pro Audio", &task);
+    if (!mmcss) printf("MMCSS unavailable (%lu)\n", GetLastError());
     rms_time = GetTickCount();
+    int current = -1, previous = 0, settle = 0;
 
     for (;;) {
         if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) break;
-        CatchKeyboard(v, keys, nk);
-        int rc = VirusProcessBlock(v, left, right, 256);
+        int arrows = ((GetAsyncKeyState(VK_DOWN) & 0x8000) != 0) - ((GetAsyncKeyState(VK_UP) & 0x8000) != 0);
+        if (arrows && arrows != previous) {
+            int next = ((current < 0 && arrows < 0 ? 0 : current) + arrows + VIRUS_PRESET_COUNT) % VIRUS_PRESET_COUNT;
+            ReleaseKeyboard(v, keys, nk);
+            if (SelectPreset(v, next) == VIRUS_OK) {
+                current = next;
+                settle = 3;
+            }
+        }
+        previous = arrows;
+        if (settle) --settle;
+        else CatchKeyboard(v, keys, nk);
+        int rc = VirusProcessBlock(v, left, right, BLOCK_FRAMES);
         if (rc != VIRUS_OK) {
             VirusDiagnostics d = { 0 };
             VirusGetDiagnostics(v, &d);
             printf("\nProcessBlock error=%d pc=%06x addr=%06x space=%u\n", rc, d.pc, d.address, d.space);
             break;
         }
-        for (int i = 0; i < 256; i++) {
+        for (int i = 0; i < BLOCK_FRAMES; i++) {
             double l = left[i], r = right[i];
             if (!isfinite(l)) l = 0;
             if (!isfinite(r)) r = 0;
@@ -236,18 +318,22 @@ int main(void) {
             rms_sum += l * l + r * r;
             rms_count++;
         }
-        if (!MMAudio_PlayAudio(&audio, left, right, 256)) {
+        if (!MMAudio_PlayAudio(&audio, left, right, BLOCK_FRAMES)) {
             printf("\nAudio playback failed\n");
             break;
         }
-        PrintRMS();
+        PrintRMS(audio.drains);
     }
 
     ReleaseKeyboard(v, keys, nk);
-    for (int i = 0; i < 32; i++) {
-        VirusProcessBlock(v, left, right, 256);
-        MMAudio_PlayAudio(&audio, left, right, 256);
+    for (int i = 0; audio.started && i < 32; i++) {
+        VirusProcessBlock(v, left, right, BLOCK_FRAMES);
+        MMAudio_PlayAudio(&audio, left, right, BLOCK_FRAMES);
     }
+    if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
+    InterlockedExchange(&stopping, 1);
+    WaitForSingleObject(logger, INFINITE);
+    CloseHandle(logger);
     MMAudio_Close(&audio);
     VirusClose(v);
     printf("\nStopped.\n");

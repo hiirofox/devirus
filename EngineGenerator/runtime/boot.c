@@ -150,11 +150,11 @@ static unsigned esai_interrupt(SnowBootBus *bus, uint32_t sr) {
 }
 
 int SnowHostSubmit(SnowBootBus *bus, const uint32_t *words, unsigned count, unsigned flags) {
-    if (!bus || (!words && count) || flags > 3 || count > 64 - bus->host_rx_count ||
+    if (!bus || (!words && count) || flags > 3 || count > SNOW_HOST_CAPACITY - bus->host_rx_count ||
         (bus->host_rx_count && flags != bus->host_flags)) return 0;
     if (!count) return 1;
     for (unsigned i = 0; i < count; ++i) {
-        unsigned slot = (bus->host_rx_head + bus->host_rx_count + i) & 63;
+        unsigned slot = (bus->host_rx_head + bus->host_rx_count + i) & (SNOW_HOST_CAPACITY - 1);
         bus->host_rx[slot] = words[i] & 0xffffff;
     }
     bus->host_rx_count += count;
@@ -222,7 +222,7 @@ static int read_peripheral(SnowBootBus *bus, uint32_t address, uint32_t *value) 
     case 0xffffc6:
         if (!(bus->host_port_control & 64) || !bus->host_rx_count) return 0;
         *value = bus->host_rx[bus->host_rx_head];
-        bus->host_rx_head = (bus->host_rx_head + 1) & 63;
+        bus->host_rx_head = (bus->host_rx_head + 1) & (SNOW_HOST_CAPACITY - 1);
         --bus->host_rx_count;
         bus->host_rx_wait = 0;
         return 1;

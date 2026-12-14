@@ -1,5 +1,6 @@
 #ifndef SNOW_BOOT_H
 #define SNOW_BOOT_H
+#define SNOW_HOST_CAPACITY 512u
 
 #include "snow_aot.h"
 #include "snow_esai.h"
@@ -24,7 +25,7 @@ typedef struct SnowBootBus {
     uint32_t shi_clock, shi_control;
     uint32_t shi_tx;
     uint32_t host_control, host_port_control;
-    uint32_t host_rx[64], host_rx_head, host_rx_count, host_flags;
+    uint32_t host_rx[SNOW_HOST_CAPACITY], host_rx_head, host_rx_count, host_flags;
     uint32_t host_tx, host_tx_full;
     /* HDI08 receive interrupt pacing, matching the DSP56367 host port:
      * at most one receive interrupt per byte, spaced by the rate limit. */

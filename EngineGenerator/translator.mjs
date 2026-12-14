@@ -16,7 +16,7 @@ const watchedBootWrites = new Set([
 const wordRegister = code => (code >= 4 && code <= 7) || (code >= 16 && code <= 39);
 const accumulatorSlice = code => code >= 8 && code <= 13;
 const supportedAluOps = new Set([
-    0x00, 0x01, 0x02, 0x03, 0x05, 0x0a, 0x09, 0x0b, 0x0d, 0x10, 0x11, 0x13, 0x14, 0x17, 0x18, 0x19, 0x1b, 0x1c, 0x1f,
+    0x00, 0x01, 0x02, 0x03, 0x05, 0x0a, 0x09, 0x0b, 0x0d, 0x10, 0x11, 0x13, 0x14, 0x16, 0x1e, 0x17, 0x18, 0x19, 0x1b, 0x1c, 0x1f,
     0x22, 0x23, 0x26, 0x27, 0x2a, 0x2b, 0x2e, 0x2f, 0x32, 0x33, 0x36, 0x37, 0x3a, 0x3b, 0x3e, 0x3f,
     ...[0x40, 0x50, 0x60, 0x70].flatMap(b => [0, 1, 2, 3, 4, 5, 6, 7].flatMap(o => [b | o, b | 8 | o])),
 ]);
@@ -35,7 +35,9 @@ export function decode(read, pc) {
         return make(mnemonic, { length: 2, extension: value, ...fields });
     }
     if (opcode === 0 || opcode === 0x200000) return make('NOP', { operation: 'nop' });
+    if (match(opcode, 0xffc0e0, 0x044040) && (opcode & 31) >= 4) return extension('LRA', {operation:'move', registerCode:opcode & 31, immediate:(pc + read(pc + 1)) & WORD_MASK});
     if (opcode === 0x00008c) return make('ENDDO', { operation: 'enddo' });
+    if (match(opcode, 0xfffff0, 0x000210)) return make('BRKcc', {operation:'break-conditional', condition:opcode & 15});
     if (match(opcode, 0xfffff0, 0x000300)) {
         return make('DEBUGcc', { operation: 'debug-conditional', condition: opcode & 15 });
     }
@@ -223,6 +225,10 @@ export function decode(read, pc) {
         return extension('MOVEP', { mmio: { space, address: 0xffff80 | (opcode & 63), access: 'write' },
             operation: 'mmio',
             mmioImmediate: true, reason: 'MMIO requires a peripheral model' });
+    }
+    if (match(opcode, 0xfec000, 0x080000) && ((opcode >>> 11) & 7) !== 6 && supportedAluOps.has(opcode & 255)) {
+        const reg = 14 + ((opcode >>> 16) & 1);
+        return make('MOVE X:R', {operation:'parallel-mem-reg', space:'X', isEa:true, ea:(opcode >>> 8) & 63, write:true, registerCode:reg, sourceCode:4, parallelDestination:reg, alu:opcode & 255});
     }
     if (match(opcode, 0xfe40c0, 0x084000)) {
         const registerCode = (opcode >>> 8) & 63;
@@ -413,7 +419,7 @@ export function decode(read, pc) {
         const effective = (opcode & 0x4000) !== 0;
         const readMemory = (opcode & 0x8000) !== 0;
         const alu = opcode & 255;
-        const mac = (alu & 0x80) !== 0 && readMemory;
+        const mac = (alu & 0x80) !== 0;
         const okAlu = mac || supportedAluOps.has(alu);
         if (effective && (ea >>> 3) === 6) {
             if (ea === 0x30) {
@@ -446,7 +452,7 @@ export function decode(read, pc) {
                 }
                 const isAcc = reg === 14 || reg === 15;
                 const mac = (alu & 0x80) !== 0 &&
-                    (wordRegister(reg) || (isAcc && (alu & 1) === 0));
+                    (wordRegister(reg) || accumulatorSlice(reg) || isAcc);
                 const plainAlu = supportedAluOps.has(alu) && (wordRegister(reg) || accumulatorSlice(reg) || (readMemory && isAcc));
                 const accumulatorStore = !readMemory && isAcc &&
                     (alu === 0 || supportedAluOps.has(alu) || (alu & 0x80) !== 0);
@@ -481,7 +487,7 @@ export function decode(read, pc) {
             if (effective && (ea >>> 3) !== 6) {
                 const validReg = wordRegister(reg) || accumulatorSlice(reg) || reg === 14 || reg === 15;
                 const mac = readMemory
-                    ? (alu & 0x80) !== 0 && (wordRegister(reg) || ((reg === 14 || reg === 15) && (alu & 1) === 0))
+                    ? (alu & 0x80) !== 0 && (wordRegister(reg) || (reg === 14 || reg === 15))
                     : (alu & 0x80) !== 0;
                 const ok = validReg && (mac || supportedAluOps.has(alu));
                 return make('MOVE', { registerCode: reg, ea, space: opcode & 0x080000 ? 'Y' : 'X',

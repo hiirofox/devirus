@@ -76,6 +76,13 @@ int SaveParams(const VirusParams *params, uint8_t *output, size_t *size) {
 
 int LoadParams(VirusParams *params, const uint8_t *data, size_t size) {
     if (!params || !data) return VIRUS_PARAMS_ARGUMENT;
+    if (size == 512 && (data[0] == 8 || data[0] == 9)) {
+        uint32_t words[173] = {0xf47555, 0x104000};
+        for (size_t i = 0; i < size; i++) words[2 + i / 3] |= (uint32_t)data[i] << (16 - 8 * (i % 3));
+        if (params->submit(params->context, words, 173)) return VIRUS_PARAMS_TRANSPORT;
+        memset(params->values, EMPTY, sizeof(params->values));
+        return VIRUS_PARAMS_OK;
+    }
     if (size < HEADER || size > HEADER + TUPLE * SLOTS || (size - HEADER) % TUPLE ||
         memcmp(data, magic, HEADER)) return VIRUS_PARAMS_FORMAT;
     size_t tuples = (size - HEADER) / TUPLE;

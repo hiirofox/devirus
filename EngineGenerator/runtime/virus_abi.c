@@ -82,7 +82,7 @@ static uint32_t ring_count(uint32_t write, uint32_t read) {
 
 static int submit_params(void *context, const uint32_t *words, size_t count) {
     VirusInstance *instance = context;
-    if (!instance || !words || count > 64 || count > 64u - instance->bus.host_rx_count)
+    if (!instance || !words || count > SNOW_HOST_CAPACITY - instance->bus.host_rx_count)
         return 1;
     /* The real STM32 host writes parameter and MIDI data with HF1 set
      * (host flags 0,1), not HF0. */
@@ -276,7 +276,7 @@ VirusInstance *VirusInit(const VirusConfig *config) {
     instance->x_words = calloc(0x20000, sizeof(uint32_t));
     instance->y_words = calloc(0x20000, sizeof(uint32_t));
     instance->external_words = calloc(0xe0000, sizeof(uint32_t));
-    instance->startup_words = calloc(0x1000, sizeof(uint32_t));
+    instance->startup_words = calloc(0x41000, sizeof(uint32_t));
     instance->input_left = calloc(VIRUS_RING_CAPACITY, sizeof(int32_t));
     instance->input_right = calloc(VIRUS_RING_CAPACITY, sizeof(int32_t));
     instance->output_left = calloc(VIRUS_RING_CAPACITY, sizeof(int32_t));
@@ -310,7 +310,7 @@ VirusInstance *VirusInit(const VirusConfig *config) {
     state->p_memory.count = 0x20000;
     state->extra_x_base = 0x8f0000;
     state->extra_x_memory.words = instance->startup_words;
-    state->extra_x_memory.count = 0x1000;
+    state->extra_x_memory.count = 0x41000;
     state->verify_program_words = 1;
 
     update_clock(instance);
@@ -393,7 +393,7 @@ int VirusProcessMidi(VirusInstance *instance, const uint8_t *bytes, uint32_t cou
     while (offset < count) {
         uint32_t batch = count - offset;
         if (batch > 64) batch = 64;
-        if (batch > 64u - instance->bus.host_rx_count) batch = 64u - instance->bus.host_rx_count;
+        if (batch > SNOW_HOST_CAPACITY - instance->bus.host_rx_count) batch = SNOW_HOST_CAPACITY - instance->bus.host_rx_count;
         if (!batch) return VIRUS_ERR_MIDI_FULL;
         for (uint32_t i = 0; i < batch; i++)
             words[i] = ((uint32_t)bytes[offset + i] << 16) | 0xffffu;
