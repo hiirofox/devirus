@@ -1,1 +1,33 @@
-node EngineGenerator/generate.mjs
+Windows PowerShell, from the project root. Requires Node, CMake, Ninja, Clang
+with llvm-profdata and the Visual Studio x64 C toolchain.
+
+    powershell -ExecutionPolicy Bypass -File EngineGenerator/depack_analyze.ps1 all 2 1800
+
+Linux with Clang, Node, CMake and Ninja.
+
+    sh EngineGenerator/depack_analyze.sh all 2 1800
+
+The pipeline consumes firmware/snow_bootrom_stream_be.bin, the matching
+snow_command_stream_be.bin, and the existing overlay metadata. It does not
+unpack proprietary update containers.
+
+Stages can be run independently in this order.
+
+    prepare -> reference -> profile -> pgo -> publish
+
+prepare generates and splits the reference and untrained candidate. profile
+counts DSP instruction PCs in the headless reference and updates the candidate
+layout. pgo builds and trains LLVM instrumentation on the final candidate
+layout, then builds an optimized native archive. publish first verifies
+float32 PCM against the reference and moves the validated result to engine/.
+The previous engine is retained under EngineGenerator/work/.
+
+The release stage can build the uninstrumented profile-free candidate.
+The validate stage runs the reference/candidate PCM comparison without publishing.
+Running node EngineGenerator/generate.mjs alone writes initial generated
+sources and analysis to EngineGenerator/work/reference/.
+
+Output under engine/ includes partitioned C, CFG and layout JSON, the matching
+LLVM profile, ABI headers, firmware stream and a ready-to-link native library
+under native/. The validation report records PCM and build input hashes.
+See 2HowToBuildMinimalTest.txt for consumer commands.

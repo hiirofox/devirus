@@ -2,11 +2,16 @@ import { copyFileSync, existsSync, mkdirSync, readFileSync, readdirSync, writeFi
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadFirmware } from './firmware.mjs';
-import { analyze, decode, hex } from './translator.mjs';
+import { analyze, decode, formBlocks, hex } from './translator.mjs';
 import { emitC } from './c_backend.mjs';
 const root = dirname(fileURLToPath(import.meta.url));
 const firmware = resolve(root, '../firmware');
-const output = resolve(root, '../engine');
+const args = process.argv.slice(2);
+const mode = args[0] ?? 'reference';
+if (!['reference', 'release', 'unchecked'].includes(mode) || args.length > 2) {
+    throw Error('Usage: node EngineGenerator/generate.mjs [reference|release|unchecked] [output]');
+}
+const output = args[1] ? resolve(args[1]) : resolve(root, 'work', mode);
 const runtime = join(root, 'runtime');
 const loaded = loadFirmware(firmware);
 const { memory, manifest } = loaded;
@@ -192,10 +197,19 @@ for (const [pc, start] of [[0x50aab,0x46d7a],[0x50ae0,0x46d7b]]) {
     const jump = main.instructions.find(i => i.pc === pc);
     jump.jumpTable = Array.from({length:6}, (_,n) => memory.X[start + 4*n]);
 }
-const code = emitC(main, 'SnowAotRun');
+main.blocks = formBlocks(main.entry, main.instructions, main.interruptVectors, main.observedTargets,
+    new Map(Object.entries(main.loopBoundaries).map(([pc, targets]) => [Number(pc), targets])));
+const code = emitC(main, 'SnowAotRun', { verify: mode === 'reference' });
 mkdirSync(output, { recursive: true });
 for (const file of readdirSync(runtime)) {
     if (/\.(c|cpp|h)$/.test(file)) copyFileSync(join(runtime, file), join(output, file));
 }
 writeFileSync(join(output, 'snow.c'), code);
 console.log(output);
+
+for (const file of ['CMakeLists.txt', 'devirusConfig.cmake']) {
+    copyFileSync(join(root, 'cmake', file), join(output, file));
+}
+copyFileSync(join(firmware, 'snow_command_stream_be.bin'), join(output, 'snow_command_stream_be.bin'));
+writeFileSync(join(output, 'cfg.json'), JSON.stringify(main, null, 2));
+writeFileSync(join(output, 'sources.cmake'), 'set(snow_sources snow.c)\n');

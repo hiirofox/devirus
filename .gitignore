@@ -38,3 +38,6 @@ MinSizeRel/
 *.dll
 *.so
 *.dylib
+/EngineGenerator/work/
+
+*.zip

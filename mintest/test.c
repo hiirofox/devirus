@@ -223,7 +223,7 @@ static void PrintRMS(unsigned drains) {
     rms_count = 0;
 }
 
-__attribute__((no_profile_instrument_function)) int main(void) {
+int main(void) {
     VirusConfig cfg = { 0 };
     cfg.abi_version = VIRUS_ABI_VERSION;
     cfg.sample_rate = 44100;
@@ -240,21 +240,6 @@ __attribute__((no_profile_instrument_function)) int main(void) {
         return 1;
     }
 
-#ifdef SNOW_TRAIN
-    float l[BLOCK_FRAMES], r[BLOCK_FRAMES];
-    int failed = 0;
-    for (int n = 1; n <= 16 && !failed; n *= 2) {
-        for (int on = 1; on >= 0 && !failed; --on) {
-            for (int i = 0; i < n; ++i) {
-                unsigned char msg[] = { on ? 0x90 : 0x80, 48 + i, on ? 100 : 0 };
-                if (VirusProcessMidi(v, msg, 3) != VIRUS_OK) failed = 1;
-            }
-            for (int i = 0; i < (on ? 128 : 64) && !failed; ++i) failed = VirusProcessBlock(v, l, r, BLOCK_FRAMES) != VIRUS_OK;
-        }
-    }
-    VirusClose(v);
-    return failed;
-#endif
     MMAudio audio;
     if (!MMAudio_Init(&audio, 44100, BLOCK_FRAMES)) {
         printf("MMAudio Init failed\n");

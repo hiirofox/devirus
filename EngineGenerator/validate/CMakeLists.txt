@@ -1,0 +1,22 @@
+cmake_minimum_required(VERSION 3.20)
+project(devirus_jit_bench LANGUAGES CXX)
+
+set(DSP56300_SOURCE "" CACHE PATH "Gearmulator source/dsp56300/source directory")
+set(DSP56300_LIB_ROOT "" CACHE PATH "Existing Release DSP56300 CMake build's source directory")
+add_executable(snow_jit_bench jit_bench.cpp)
+target_compile_features(snow_jit_bench PRIVATE cxx_std_17)
+target_compile_definitions(snow_jit_bench PRIVATE ASMJIT_STATIC)
+target_include_directories(snow_jit_bench PRIVATE "${DSP56300_SOURCE}" "${DSP56300_SOURCE}/asmjit/src")
+foreach(lib dsp56kEmu dsp56kBase asmjit vtuneSdk)
+    find_library(${lib}_LIB NAMES "${lib}"
+        PATHS "${DSP56300_LIB_ROOT}/${lib}/Release" "${DSP56300_LIB_ROOT}/${lib}"
+        NO_DEFAULT_PATH REQUIRED)
+    target_link_libraries(snow_jit_bench PRIVATE "${${lib}_LIB}")
+endforeach()
+if(WIN32)
+    target_link_libraries(snow_jit_bench PRIVATE ws2_32 winmm dbghelp)
+endif()
+if(MSVC)
+    target_compile_options(snow_jit_bench PRIVATE /utf-8)
+    target_link_options(snow_jit_bench PRIVATE /LTCG)
+endif()

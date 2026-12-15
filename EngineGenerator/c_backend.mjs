@@ -336,7 +336,7 @@ function emitAluC(lines, id, alu) {
     lines.push(`    state->sr = newsr_${id};`);
 }
 
-export function emitC(cfg, symbol) {
+export function emitC(cfg, symbol, { verify = true } = {}) {
     const labels = new Set(cfg.instructions.map(i => i.pc));
     const variants = cfg.instructions.flatMap(i => [i, ...(i.patches ?? [])]);
     const returns = [...new Set(variants.filter(i => i.operation === 'call' ||
@@ -1103,7 +1103,7 @@ export function emitC(cfg, symbol) {
                 '    default: goto unsupported;', '    }', '}');
             continue;
         }
-        if (id >= SNOW_EXTERNAL_BASE) {
+        if (verify && id >= SNOW_EXTERNAL_BASE) {
             lines.push(`    if (!SnowVerifyInstruction(state, ${id}u, ${i.opcode}u, ${i.extension === undefined ? 'UINT32_MAX' : `${i.extension}u`})) goto unsupported;`);
         }
 
@@ -1287,7 +1287,7 @@ export function emitC(cfg, symbol) {
                 : `${i.repCount}u`;
             lines.push(`    uint32_t rep_limit_${id} = ${repCountExpr};`);
             lines.push(`    for (uint32_t rep_${id} = 0; rep_${id} < rep_limit_${id}; ++rep_${id}) {`);
-            if (i.repBody.pc >= SNOW_EXTERNAL_BASE) {
+            if (verify && i.repBody.pc >= SNOW_EXTERNAL_BASE) {
                 lines.push(`        if (!SnowVerifyInstruction(state, ${i.repBody.pc}u, ${i.repBody.opcode}u, ${i.repBody.extension === undefined ? 'UINT32_MAX' : `${i.repBody.extension}u`})) goto unsupported;`);
             }
             emitLinearOpC(i.repBody, `${id}_rep`);

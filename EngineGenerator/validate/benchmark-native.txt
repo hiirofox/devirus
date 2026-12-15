@@ -1,0 +1,66 @@
+run=1 engine=reference
+preset=-1 voices=1 frames=83790 seconds=0.209472
+preset=-1 voices=2 frames=83790 seconds=0.237499
+preset=-1 voices=4 frames=83790 seconds=0.296399
+preset=-1 voices=8 frames=83790 seconds=0.415493
+preset=-1 voices=16 frames=83790 seconds=0.432665
+frames=418950 nonzero=303036 init=0.020491s render=1.591529s
+run=1 engine=candidate
+preset=-1 voices=1 frames=83790 seconds=0.197731
+preset=-1 voices=2 frames=83790 seconds=0.227980
+preset=-1 voices=4 frames=83790 seconds=0.280179
+preset=-1 voices=8 frames=83790 seconds=0.391061
+preset=-1 voices=16 frames=83790 seconds=0.405014
+frames=418950 nonzero=303036 init=0.019935s render=1.501965s
+run=1 engine=jit
+voices=1 frames=83790 nonzero=60411 instructions=317553215 seconds=0.122607
+voices=2 frames=83790 nonzero=60608 instructions=330467730 seconds=0.124764
+voices=4 frames=83790 nonzero=60800 instructions=330467760 seconds=0.154434
+voices=8 frames=83790 nonzero=60032 instructions=330467760 seconds=0.211305
+voices=16 frames=83790 nonzero=60800 instructions=330467760 seconds=0.237387
+render=0.850498s
+run=2 engine=candidate
+preset=-1 voices=1 frames=83790 seconds=0.198537
+preset=-1 voices=2 frames=83790 seconds=0.225123
+preset=-1 voices=4 frames=83790 seconds=0.281219
+preset=-1 voices=8 frames=83790 seconds=0.391757
+preset=-1 voices=16 frames=83790 seconds=0.405896
+frames=418950 nonzero=303036 init=0.019776s render=1.502533s
+run=2 engine=jit
+voices=1 frames=83790 nonzero=60411 instructions=317553215 seconds=0.121836
+voices=2 frames=83790 nonzero=60608 instructions=330467730 seconds=0.125408
+voices=4 frames=83790 nonzero=60800 instructions=330467760 seconds=0.155839
+voices=8 frames=83790 nonzero=60032 instructions=330467760 seconds=0.210666
+voices=16 frames=83790 nonzero=60800 instructions=330467760 seconds=0.238437
+render=0.852187s
+run=2 engine=reference
+preset=-1 voices=1 frames=83790 seconds=0.208189
+preset=-1 voices=2 frames=83790 seconds=0.237233
+preset=-1 voices=4 frames=83790 seconds=0.297569
+preset=-1 voices=8 frames=83790 seconds=0.416407
+preset=-1 voices=16 frames=83790 seconds=0.429225
+frames=418950 nonzero=303036 init=0.021039s render=1.588623s
+run=3 engine=jit
+voices=1 frames=83790 nonzero=60411 instructions=317553215 seconds=0.122097
+voices=2 frames=83790 nonzero=60608 instructions=330467730 seconds=0.124876
+voices=4 frames=83790 nonzero=60800 instructions=330467760 seconds=0.155361
+voices=8 frames=83790 nonzero=60032 instructions=330467760 seconds=0.209793
+voices=16 frames=83790 nonzero=60800 instructions=330467760 seconds=0.241547
+render=0.853674s
+run=3 engine=reference
+preset=-1 voices=1 frames=83790 seconds=0.206734
+preset=-1 voices=2 frames=83790 seconds=0.236637
+preset=-1 voices=4 frames=83790 seconds=0.297033
+preset=-1 voices=8 frames=83790 seconds=0.415752
+preset=-1 voices=16 frames=83790 seconds=0.433331
+frames=418950 nonzero=303036 init=0.020566s render=1.589487s
+run=3 engine=candidate
+preset=-1 voices=1 frames=83790 seconds=0.198105
+preset=-1 voices=2 frames=83790 seconds=0.224209
+preset=-1 voices=4 frames=83790 seconds=0.279012
+preset=-1 voices=8 frames=83790 seconds=0.392077
+preset=-1 voices=16 frames=83790 seconds=0.408520
+frames=418950 nonzero=303036 init=0.020145s render=1.501923s
+reference median=1.589487s range=1.588623–1.591529s
+candidate median=1.501965s range=1.501923–1.502533s
+jit median=0.852187s range=0.850498–0.853674s

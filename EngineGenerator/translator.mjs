@@ -883,27 +883,6 @@ export function analyze(read, entry, interruptVectors = [], observedTargets = []
             }
         }
     }
-    const leaders = new Set([entry, ...interruptVectors.map(vector => vector.handler), ...observedTargets.map(item => item.target)]);
-    for (const instruction of list) {
-        if (instruction.flow !== 'next') instruction.successors.forEach(pc => leaders.add(pc));
-    }
-    const assigned = new Set();
-    const blocks = [];
-    for (const start of [...leaders, ...at.keys()]) {
-        if (assigned.has(start) || !at.has(start)) continue;
-        const block = { entry: start, instructions: [], successors: [] };
-        let current = at.get(start);
-        while (current && !assigned.has(current.pc)) {
-            block.instructions.push(current.pc);
-            assigned.add(current.pc);
-            block.successors = current.successors;
-            const next = current.successors[0];
-            if (current.flow !== 'next' || current.successors.length > 1 || leaders.has(next)) break;
-            current = at.get(next);
-        }
-        blocks.push(block);
-    }
-
     const direct = list.filter(i => i.target !== undefined);
     const indirect = list.filter(i => i.flow.startsWith('indirect') || i.flow === 'return');
     const unresolved = [
@@ -921,7 +900,8 @@ export function analyze(read, entry, interruptVectors = [], observedTargets = []
         };
     });
     return {
-        entry, instructions: list, blocks, interruptVectors, observedTargets, extensionWords: [...extensions].sort((a, b) => a - b),
+        entry, instructions: list, blocks: formBlocks(entry, list, interruptVectors, observedTargets, loopBoundaries),
+        interruptVectors, observedTargets, extensionWords: [...extensions].sort((a, b) => a - b),
         conflicts: [...conflicts], observedInstructionStarts: list.filter(i => i.opcode !== undefined).length,
         decodedInstructions: list.filter(i => i.length > 0).length,
         translatedInstructions: conflicts.size ? 0 : list.filter(i => i.operation).length,
@@ -943,4 +923,38 @@ export function analyze(read, entry, interruptVectors = [], observedTargets = []
             'Dynamic code and targets', 'Peripheral behavior, MIDI and audio',
         ],
     };
+}
+
+export function formBlocks(entry, instructions, interruptVectors, observedTargets, loopBoundaries) {
+    const at = new Map();
+    const leaders = new Set([entry, ...interruptVectors.map(vector => vector.handler), ...observedTargets.map(item => item.target)]);
+    for (const instruction of instructions) {
+        const { pc, flow, patches = [], variants = [], jumpTable = [] } = instruction;
+        const successors = [...new Set([
+            ...instruction.successors, ...patches.flatMap(variant => variant.successors),
+            ...variants.map(variant => variant.target), ...jumpTable,
+        ])];
+        const terminal = flow !== 'next' || successors.length !== 1 ||
+            patches.some(variant => variant.flow !== 'next') ||
+            jumpTable.length > 0 || loopBoundaries.has(pc);
+        if (terminal) successors.forEach(target => leaders.add(target));
+        at.set(pc, { successors, terminal });
+    }
+    const assigned = new Set();
+    const blocks = [];
+    for (const start of [...leaders, ...at.keys()]) {
+        if (assigned.has(start) || !at.has(start)) continue;
+        const block = { entry: start, instructions: [], successors: [] };
+        for (let pc = start; at.has(pc) && !assigned.has(pc);) {
+            const { successors, terminal } = at.get(pc);
+            block.instructions.push(pc);
+            assigned.add(pc);
+            block.successors = successors;
+            const [next] = successors;
+            if (terminal || leaders.has(next)) break;
+            pc = next;
+        }
+        blocks.push(block);
+    }
+    return blocks;
 }

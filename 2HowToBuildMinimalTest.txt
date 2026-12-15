@@ -1,1 +1,22 @@
-run build-pgo.ps1
+After EngineGenerator has published engine/, run from a Visual Studio x64
+developer shell on Windows.
+
+    cmake -S mintest -B mintest/build -G Ninja -DCMAKE_BUILD_TYPE=Release
+    cmake --build mintest/build --parallel 2
+    mintest/build/test.exe
+
+or in vs:
+	cd mintest/
+	cmake -S . -B build-vs2022 -G "Visual Studio 17 2022" -A x64
+	cmake --build build-vs2022 --config Release --parallel 8
+
+
+mintest links devirus::virus_abi from the native engine package when available.
+Other applications can use find_package(devirus CONFIG REQUIRED) with
+CMAKE_PREFIX_PATH pointing to engine/native. Link devirus::virus_abi and pass
+the path to snow_command_stream_be.bin in VirusConfig.firmware_path.
+
+To build the engine from its published C sources instead, configure engine/
+directly or use add_subdirectory with its CMakeLists.txt. To apply PGO to a
+source build, pass -DSNOW_PROFILE=<absolute-path-to-engine/snow.profdata>
+using the matching Clang version recorded in engine/validation.json.

@@ -167,6 +167,13 @@ uint32_t SnowDisplacedAddress(SnowAotState *state, uint32_t address_reg, int32_t
 
 static uint32_t *data_cell(SnowAotState *state, uint32_t space, uint32_t address) {
     uint32_t *result = 0;
+#ifdef SNOW_FIXED_ABI_MEMORY
+    /* VirusInit owns these complete banks for the lifetime of the engine. */
+    if (address < 0x020000)
+        return (space == 2 ? state->p_memory.words : state->memory[space].words) + address;
+    if (address < 0x100000)
+        return state->memory[2].words + (address - 0x020000);
+#endif
     if (address >= 0x100000) {
         uint32_t index = address >= 0xfc0000 ? 0x1000 + address - 0xfc0000 : address - state->extra_x_base;
         SnowAotMemory *view = &state->extra_x_memory;
