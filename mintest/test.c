@@ -228,12 +228,6 @@ int main(void) {
     cfg.abi_version = VIRUS_ABI_VERSION;
     cfg.sample_rate = 44100;
     cfg.max_block_frames = BLOCK_FRAMES;
-    char path[MAX_PATH];
-    DWORD len = GetModuleFileNameA(NULL, path, MAX_PATH);
-    if (!len || len >= MAX_PATH) return 1;
-    char *file = strrchr(path, '\\');
-    if (!file || strcpy_s(file + 1, sizeof(path) - (file + 1 - path), "snow_command_stream_be.bin")) return 1;
-    cfg.firmware_path = path;
     VirusInstance* v = VirusInit(&cfg);
     if (!v) {
         printf("VirusInit failed\n");

@@ -343,6 +343,9 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
         i.operation === 'conditional-call' || i.flow === 'indirect-call')
         .map(i => i.flow === 'indirect-call' ? i.successors[0] : i.successors[1]))];
     const label = pc => labels.has(pc) ? `pc${pc}` : 'unmapped';
+    const linearEa = (ea, reg) => !verify && Number.isInteger(ea) && ((ea >> 3) & 7) !== 6 && reg >= 4 && reg < 32;
+    const memoryEa = (ea, space, write, reg) =>
+        `${space < 2 && linearEa(ea, reg) ? 'SnowMemoryEaLinear' : 'SnowMemoryEa'}(state, ${ea}u, ${space}u, ${write ? 1 : 0}u, ${reg}u)`;
     const lines = [
         '#include "snow_aot.h"',
         '#include <stdint.h>',
@@ -366,6 +369,8 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
         'uint32_t SnowEaAddress(SnowAotState *state, uint32_t ea, uint32_t *next_rn_out);',
         'uint32_t SnowLuaAddress(SnowAotState *state, uint32_t ea);',
         'int SnowMemoryEa(SnowAotState *state, uint32_t ea, uint32_t space, uint32_t write, uint32_t reg);',
+        '#define SnowMemoryEaLinear SnowMemoryEa',
+        '#define SnowTryRepMemoryEa(state, ea, space, write, reg, count) 0',
         'int SnowMemoryAbs(SnowAotState *state, uint32_t address, uint32_t space, uint32_t write, uint32_t reg);',
         'uint32_t SnowControlRead(SnowAotState *state, uint32_t control);',
         'void SnowControlWrite(SnowAotState *state, uint32_t control, uint32_t value);',
@@ -832,7 +837,7 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
                     );
                 }
                 lines.push(
-                    `    int pmrst_${id} = SnowMemoryEa(state, ${i.ea}u, ${i.space === 'Y' ? 1 : 0}, ${i.write ? 1 : 0}, ${i.registerCode}u);`,
+                    `    int pmrst_${id} = ${memoryEa(i.ea, i.space === 'Y' ? 1 : 0, i.write, i.registerCode)};`,
                     `    if (pmrst_${id} != 0) return pmrst_${id};`
                 );
             } else {
@@ -960,13 +965,13 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
             }
             if (i.xWrite) {
                 lines.push(
-                    `    int xyxwst_${id} = SnowMemoryEa(state, ${i.xEa}u, 0, 1, ${i.xReg}u);`,
+                    `    int xyxwst_${id} = ${memoryEa(i.xEa, 0, true, i.xReg)};`,
                     `    if (xyxwst_${id} != 0) return xyxwst_${id};`
                 );
             }
             if (i.yWrite) {
                 lines.push(
-                    `    int xyywst_${id} = SnowMemoryEa(state, ${i.yEa}u, 1, 1, ${i.yReg}u);`,
+                    `    int xyywst_${id} = ${memoryEa(i.yEa, 1, true, i.yReg)};`,
                     `    if (xyywst_${id} != 0) return xyywst_${id};`
                 );
             }
@@ -974,13 +979,13 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
             else if (i.alu) emitAluC(lines, id, i.alu);
             if (!i.xWrite) {
                 lines.push(
-                    `    int xyxrst_${id} = SnowMemoryEa(state, ${i.xEa}u, 0, 0, ${i.xReg}u);`,
+                    `    int xyxrst_${id} = ${memoryEa(i.xEa, 0, false, i.xReg)};`,
                     `    if (xyxrst_${id} != 0) return xyxrst_${id};`
                 );
             }
             if (!i.yWrite) {
                 lines.push(
-                    `    int xyyrst_${id} = SnowMemoryEa(state, ${i.yEa}u, 1, 0, ${i.yReg}u);`,
+                    `    int xyyrst_${id} = ${memoryEa(i.yEa, 1, false, i.yReg)};`,
                     `    if (xyyrst_${id} != 0) return xyyrst_${id};`
                 );
             }
@@ -988,16 +993,18 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
         if (i.operation === 'memory-ea') {
             if (i.write) {
                 if (i.mac) lines.push('    if ((state->sr & 0x126000u) != 0) goto unsupported;');
+                if (linearEa(i.ea, i.registerCode)) lines.push('#ifndef SNOW_LINEAR_EA_FAST_PATH');
                 lines.push(
                     `    uint32_t eaaddr_${id} = SnowEaAddress(state, ${i.ea}u, NULL);`,
                     `    if (eaaddr_${id} == UINT32_MAX || ${symbol}WriteBlocked(state, eaaddr_${id})) goto unsupported;`
                 );
+                if (linearEa(i.ea, i.registerCode)) lines.push('#endif');
             } else {
                 if (i.mac) emitMacC(lines, i);
                 else if (i.alu) emitAluC(lines, id, i.alu);
             }
             lines.push(
-                `    int eastatus_${id} = SnowMemoryEa(state, ${i.ea}u, ${i.space === 'Y' ? 1 : 0}, ${i.write ? 1 : 0}, ${i.registerCode}u);`,
+                `    int eastatus_${id} = ${memoryEa(i.ea, i.space === 'Y' ? 1 : 0, i.write, i.registerCode)};`,
                 `    if (eastatus_${id} != 0) return eastatus_${id};`
             );
             if (i.write) { if (i.mac) emitMacC(lines, i, false); else if (i.alu) emitAluC(lines, id, i.alu); }
@@ -1286,12 +1293,23 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
                 ? `(state->registers[${i.repRegister}] & 0xffffu)`
                 : `${i.repCount}u`;
             lines.push(`    uint32_t rep_limit_${id} = ${repCountExpr};`);
+            const op = i.repBody;
+            const repMode = (op.ea >> 3) & 7;
+            // The repeated register must not supply the address for the next iteration.
+            const fastMemory = op.operation === 'memory-ea' && !op.mac && !op.alu &&
+                linearEa(op.ea, op.registerCode) && repMode >= 2 && repMode <= 4 &&
+                op.registerCode !== 16 + (op.ea & 7);
+            if (fastMemory) {
+                lines.push(`    if (!SnowTryRepMemoryEa(state, ${op.ea}u, ${op.space === 'Y' ? 1 : 0}u, ${op.write ? 1 : 0}u, ${op.registerCode}u, rep_limit_${id})) {`);
+            }
             lines.push(`    for (uint32_t rep_${id} = 0; rep_${id} < rep_limit_${id}; ++rep_${id}) {`);
             if (verify && i.repBody.pc >= SNOW_EXTERNAL_BASE) {
                 lines.push(`        if (!SnowVerifyInstruction(state, ${i.repBody.pc}u, ${i.repBody.opcode}u, ${i.repBody.extension === undefined ? 'UINT32_MAX' : `${i.repBody.extension}u`})) goto unsupported;`);
             }
             emitLinearOpC(i.repBody, `${id}_rep`);
-            lines.push(`    }`, `    SnowChargeRep(state, rep_limit_${id});`, `    state->pc = ${after};`,
+            lines.push('    }');
+            if (fastMemory) lines.push('    }');
+            lines.push(`    SnowChargeRep(state, rep_limit_${id});`, `    state->pc = ${after};`,
                 `    if (!state->instructions_left) goto suspend;`, `    goto ${label(after)};`, `}`);
             continue;
         }

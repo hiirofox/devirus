@@ -6,8 +6,8 @@ if (!firmware || !reference || !candidate || !jit || !/^[1-9]\d*$/.test(repeats)
     throw Error('Usage: node compare.mjs firmware reference_trainer candidate_trainer snow_jit_bench [repeats]');
 }
 const cases = [
-    { name: 'reference', executable: reference, args: [firmware, '-', '--default-preset'] },
-    { name: 'candidate', executable: candidate, args: [firmware, '-', '--default-preset'] },
+    { name: 'reference', executable: reference, args: ['-', '--default-preset'] },
+    { name: 'candidate', executable: candidate, args: ['-', '--default-preset'] },
     { name: 'jit', executable: jit, args: [firmware] },
 ];
 for (const item of cases) item.seconds = [];

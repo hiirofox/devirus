@@ -35,7 +35,7 @@ Windows x64，Intel Core i7-13650HX。参考与候选均使用 Clang 22.1.4 Rele
 ```powershell
 cmake -S EngineGenerator/validate -B EngineGenerator/work/build-jit -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_TRY_COMPILE_CONFIGURATION=Release -DDSP56300_SOURCE="D:/Projects/codex_test/TirusWind/gearmulator/source/dsp56300/source" -DDSP56300_LIB_ROOT="D:/Projects/c++/devirus/build/ref/source"
 cmake --build EngineGenerator/work/build-jit --parallel 1
-node EngineGenerator/validate/compare.mjs engine/snow_command_stream_be.bin EngineGenerator/work/build-reference/snow_train.exe EngineGenerator/work/build-pgo/snow_train.exe EngineGenerator/work/build-jit/snow_jit_bench.exe 5
+node EngineGenerator/validate/compare.mjs firmware/snow_command_stream_be.bin EngineGenerator/work/build-reference/snow_train.exe EngineGenerator/work/build-pgo/snow_train.exe EngineGenerator/work/build-jit/snow_jit_bench.exe 5
 ```
 
 运行日志位于 `EngineGenerator/validate/benchmark.txt`。生成器命令见根目录 `1HowToGenerateEngine.txt`。

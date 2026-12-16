@@ -31,7 +31,7 @@ const shift = 9;
 const pages = new Map();
 const linearHelpers = new Set([
     'SnowControlRead', 'SnowControlWrite', 'SnowDisplacedAddress', 'SnowEaAddress',
-    'SnowLoadDisplaced', 'SnowLuaAddress', 'SnowMemoryAbs', 'SnowMemoryEa',
+    'SnowLoadDisplaced', 'SnowLuaAddress', 'SnowMemoryAbs', 'SnowMemoryEa', 'SnowMemoryEaLinear',
     'SnowMemoryLong', 'SnowModifierMemory', 'SnowMoveRegToReg', 'SnowReadMoveSource',
     'SnowRotateAccumulator', 'SnowStoreAccumulator', 'SnowStoreAccumulatorPostincrement',
     'SnowStoreDisplacedWord', 'SnowWriteMoveDest', 'SnowAotRunWriteBlocked',
@@ -104,11 +104,79 @@ const blocked = useBlocks
 const runtime = readFileSync(join(dirname(input), 'dsp_runtime.c'), 'utf8');
 const helpers = /^(int|void|uint32_t|uint64_t) (\*?)(Snow\w+)\(/gm;
 const aliases = [...new Set([...runtime.matchAll(helpers)].map(m => m[3]))].map(name => '#define ' + name + ' hot_' + name + '\n').join('');
+const linearMemory = `
+#define SNOW_LINEAR_EA_FAST_PATH 1
+#undef SnowMemoryEaLinear
+#undef SnowTryRepMemoryEa
+
+// Share the full AGU and peripheral path across specialized instruction sites.
+static __attribute__((noinline)) int snow_memory_ea_slow(
+    SnowAotState *state, uint32_t ea, uint32_t space, uint32_t write, uint32_t reg) {
+    return SnowMemoryEa(state, ea, space, write, reg);
+}
+
+static inline __attribute__((always_inline)) int SnowMemoryEaLinear(
+    SnowAotState *state, uint32_t ea, uint32_t space, uint32_t write, uint32_t reg) {
+    const uint32_t rn = ea & 7u;
+    const uint32_t mode = (ea >> 3) & 7u;
+    const uint32_t base = state->registers[16u + rn] & WORD_MASK;
+    uint32_t delta = 0;
+    if (mode <= 1 || mode == 5) {
+        delta = state->registers[24u + rn];
+        if (mode == 0) delta = 0u - delta;
+    } else if (mode != 4) {
+        delta = mode == 3 ? 1u : UINT32_MAX;
+    }
+    const uint32_t updated = (base + delta) & WORD_MASK;
+    const uint32_t address = mode == 5 || mode == 7 ? updated : base;
+    if (address >= 0x100000u || (state->sr & (COMPATIBILITY | 0x20000u)) ||
+        (mode != 4 && (state->modifiers[rn] & WORD_MASK) != WORD_MASK)) {
+        return snow_memory_ea_slow(state, ea, space, write, reg);
+    }
+
+    uint32_t *cell = data_cell(state, space, address);
+    if (write) *cell = read_reg5(state, reg);
+    else write_reg5(state, reg, *cell);
+    if (write || reg != 16u + rn) {
+        state->registers[16u + rn] = mode == 5 ? base : updated;
+    }
+    return SNOW_AOT_BUDGET;
+}
+
+static inline __attribute__((always_inline)) int SnowTryRepMemoryEa(
+    SnowAotState *state, uint32_t ea, uint32_t space, uint32_t write,
+    uint32_t reg, uint32_t count) {
+    if (count == 0) return 1;
+    const uint32_t rn = ea & 7u;
+    const uint32_t mode = (ea >> 3) & 7u;
+    const int32_t step = mode == 4 ? 0 : mode == 3 ? 1 : -1;
+    const uint32_t base = state->registers[16u + rn] & WORD_MASK;
+    const uint32_t last = base + step * (int32_t)(count - 1);
+    // One RAM bank, no wrap before the last access, and no peripheral callbacks.
+    if (base >= 0x100000u || last >= 0x100000u ||
+        (base < 0x020000u) != (last < 0x020000u) ||
+        (state->sr & (COMPATIBILITY | 0x20000u)) ||
+        (mode != 4 && (state->modifiers[rn] & WORD_MASK) != WORD_MASK)) {
+        return 0;
+    }
+
+    if (write) {
+        uint32_t *cell = data_cell(state, space, base);
+        const uint32_t value = read_reg5(state, reg);
+        if (step == 0) *cell = value;
+        else for (uint32_t i = 0; i < count; ++i) cell[step * (int32_t)i] = value;
+    } else {
+        // Each read replaces the same register slice without touching the other bits.
+        write_reg5(state, reg, *data_cell(state, space, last));
+    }
+    state->registers[16u + rn] = (last + step) & WORD_MASK;
+    return 1;
+}
+`;
 const inline = (useBlocks ? '#define SNOW_FIXED_ABI_MEMORY 1\n' : '') +
     aliases + runtime.replace(helpers, 'static inline __attribute__((always_inline)) $&') + '\n';
-//const units = Array.from({length:Number(count)}, () => common + blocked);
-const units = Array.from({ length: Number(count) }, () => common + inline + blocked);//强制内联所有SnowMemoryEa
-const hotUnits = new Map(hotPages.map(page => [page, common + inline + blocked]));
+const units = Array.from({ length: Number(count) }, () => common + inline + blocked);
+const hotUnits = new Map(hotPages.map(page => [page, common + inline + blocked + (useBlocks ? linearMemory : '')]));
 let dispatch = common + (useBlocks ? '' : source.slice(guard, fnStart).replace(/^static /, ''));
 if (track) dispatch += 'uint64_t snow_hits[1u << 20];\n';
 let table = 'static int (*const pages[])(SnowAotState *) = {\n';
@@ -151,7 +219,7 @@ for (const [i, code] of units.entries()) writeFileSync(join(output, 'part_' + i 
 writeFileSync(join(output, 'dispatch.c'), dispatch);
 console.log(blocks.length, 'instructions,', pages.size, 'pages,', units.length + hotUnits.size, 'units');
 
-const files = ['dispatch.c', ...[...hotUnits.keys()].map(page => 'hot_' + page + '.c'),
+const files = ['dispatch.c', 'snow_firmware.c', ...[...hotUnits.keys()].map(page => 'hot_' + page + '.c'),
     ...units.map((_, index) => 'part_' + index + '.c')];
 writeFileSync(join(output, 'sources.cmake'), 'set(snow_sources\n    ' + files.join('\n    ') + '\n)\n');
 writeFileSync(join(output, 'layout.json'), JSON.stringify({ hotPages, blockLengths, localState }, null, 2) + '\n');

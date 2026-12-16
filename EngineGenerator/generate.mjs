@@ -14,7 +14,7 @@ if (!['reference', 'release', 'unchecked'].includes(mode) || args.length > 2) {
 const output = args[1] ? resolve(args[1]) : resolve(root, 'work', mode);
 const runtime = join(root, 'runtime');
 const loaded = loadFirmware(firmware);
-const { memory, manifest } = loaded;
+const { memory, manifest, stream } = loaded;
 const baseReadProgram = loaded.readProgram;
 // The firmware uploads code modules from X memory into P RAM at runtime.
 // `overlays.json` maps those P word addresses to the uploaded values so the
@@ -210,6 +210,14 @@ console.log(output);
 for (const file of ['CMakeLists.txt', 'devirusConfig.cmake']) {
     copyFileSync(join(root, 'cmake', file), join(output, file));
 }
-copyFileSync(join(firmware, 'snow_command_stream_be.bin'), join(output, 'snow_command_stream_be.bin'));
+const firmwareSource = ['#include <stddef.h>', '#include <stdint.h>', '',
+    'const uint32_t snow_firmware_words[] = {'];
+for (let offset = 0; offset < stream.length; offset += 8) {
+    const row = Array.from(stream.subarray(offset, offset + 8), word => `0x${word.toString(16).padStart(6, '0')}u`);
+    firmwareSource.push(`    ${row.join(', ')},`);
+}
+firmwareSource.push('};',
+    'const size_t snow_firmware_word_count = sizeof(snow_firmware_words) / sizeof(snow_firmware_words[0]);', '');
+writeFileSync(join(output, 'snow_firmware.c'), firmwareSource.join('\n'));
 writeFileSync(join(output, 'cfg.json'), JSON.stringify(main, null, 2));
-writeFileSync(join(output, 'sources.cmake'), 'set(snow_sources snow.c)\n');
+writeFileSync(join(output, 'sources.cmake'), 'set(snow_sources snow.c snow_firmware.c)\n');

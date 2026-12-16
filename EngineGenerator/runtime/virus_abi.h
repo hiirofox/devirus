@@ -16,8 +16,8 @@ typedef struct VirusInstance VirusInstance;
  * sample_rate selects the ESAI word clock (the DSP runs at its firmware PLL
  * rate; the number of instructions per sample period follows from it).
  * max_block_frames is an upper bound accepted by VirusProcessBlock.
- * firmware_path points at the real Snow HDI08 command stream; it is read once
- * during VirusInit and may be NULL to use the embedded copy. */
+ * firmware_path is reserved for ABI compatibility. VirusInit uses the embedded
+ * Snow HDI08 command stream. Set firmware_path to NULL. */
 typedef struct VirusConfig {
     uint32_t abi_version;
     uint32_t sample_rate;

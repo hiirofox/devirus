@@ -2,9 +2,11 @@
 #include "snow_boot.h"
 #include "virus_params.h"
 
-#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+
+extern const uint32_t snow_firmware_words[];
+extern const size_t snow_firmware_word_count;
 
 #define VIRUS_RING_CAPACITY 16384u
 #define VIRUS_RING_MASK (VIRUS_RING_CAPACITY - 1u)
@@ -177,35 +179,9 @@ static int advance(VirusInstance *instance, uint32_t frames, uint64_t max_instru
  * command 0/1/2 write P/X/Y, command 3 writes Y with each 24-bit word split
  * into two 12-bit values stored in the high half of two words, command 4 is
  * the terminal jump. External addresses are shared across P/X/Y. */
-static int load_stream(VirusInstance *instance, const char *path, uint32_t *entry_out) {
-    FILE *file = fopen(path, "rb");
-    if (!file) return -1;
-    if (fseek(file, 0, SEEK_END) != 0) { fclose(file); return -1; }
-    long bytes = ftell(file);
-    if (bytes <= 0 || (bytes % 3) != 0) { fclose(file); return -1; }
-    if (fseek(file, 0, SEEK_SET) != 0) { fclose(file); return -1; }
-    size_t words_count = (size_t)(bytes / 3);
-    uint8_t *bytes_buffer = malloc((size_t)bytes);
-    uint32_t *words = malloc(words_count * sizeof(uint32_t));
-    if (!bytes_buffer || !words) {
-        free(bytes_buffer);
-        free(words);
-        fclose(file);
-        return -1;
-    }
-    if (fread(bytes_buffer, 1, (size_t)bytes, file) != (size_t)bytes) {
-        free(bytes_buffer);
-        free(words);
-        fclose(file);
-        return -1;
-    }
-    fclose(file);
-    for (size_t i = 0; i < words_count; i++)
-        words[i] = ((uint32_t)bytes_buffer[i * 3] << 16) |
-                   ((uint32_t)bytes_buffer[i * 3 + 1] << 8) | bytes_buffer[i * 3 + 2];
-    free(bytes_buffer);
-
-    int result = -1;
+static int load_stream(VirusInstance *instance, uint32_t *entry_out) {
+    const uint32_t *words = snow_firmware_words;
+    const size_t words_count = snow_firmware_word_count;
     for (size_t offset = 0; words_count - offset >= 3;) {
         uint32_t command = words[offset];
         uint32_t address = words[offset + 1];
@@ -214,8 +190,7 @@ static int load_stream(VirusInstance *instance, const char *path, uint32_t *entr
         if (command == 4) {
             if (payload != words_count || address >= 0x100000) break;
             *entry_out = address;
-            result = 0;
-            break;
+            return 0;
         }
         int split = command == 3;
         if (command > 3 || count > words_count - payload || address >= 0x100000 ||
@@ -241,8 +216,7 @@ static int load_stream(VirusInstance *instance, const char *path, uint32_t *entr
         }
         offset = payload + count;
     }
-    free(words);
-    return result;
+    return -1;
 }
 
 static void destroy_instance(VirusInstance *instance) {
@@ -292,8 +266,7 @@ VirusInstance *VirusInit(const VirusConfig *config) {
     }
 
     uint32_t entry = 0;
-    const char *path = config->firmware_path ? config->firmware_path : "firmware/snow_command_stream_be.bin";
-    if (load_stream(instance, path, &entry) != 0) {
+    if (load_stream(instance, &entry) != 0) {
         destroy_instance(instance);
         return NULL;
     }

@@ -51,15 +51,15 @@ static double now(void)
 
 int main(int argc, char **argv)
 {
-    if (argc < 2 || argc > 4 ||
-        (argc == 4 && strcmp(argv[3], "--quick") && strcmp(argv[3], "--default-preset")))
+    if (argc > 3 ||
+        (argc == 3 && strcmp(argv[2], "--quick") && strcmp(argv[2], "--default-preset")))
     {
-        fprintf(stderr, "Usage: snow_train firmware [raw-float32-output or - [--quick|--default-preset]]\n");
+        fprintf(stderr, "Usage: snow_train [raw-float32-output or - [--quick|--default-preset]]\n");
         return 1;
     }
-    const int default_only = argc == 4;
-    const int quick = default_only && !strcmp(argv[3], "--quick");
-    VirusConfig cfg = {VIRUS_ABI_VERSION, 44100, block_size, 0, argv[1]};
+    const int default_only = argc == 3;
+    const int quick = default_only && !strcmp(argv[2], "--quick");
+    VirusConfig cfg = {VIRUS_ABI_VERSION, 44100, block_size, 0, NULL};
     const double start = now();
     VirusInstance *virus = VirusInit(&cfg);
     const double init = now() - start;
@@ -68,8 +68,8 @@ int main(int argc, char **argv)
         fprintf(stderr, "VirusInit failed\n");
         return 1;
     }
-    const int capture = argc >= 3 && strcmp(argv[2], "-");
-    FILE *pcm = capture ? fopen(argv[2], "wb") : NULL;
+    const int capture = argc >= 2 && strcmp(argv[1], "-");
+    FILE *pcm = capture ? fopen(argv[1], "wb") : NULL;
     float l[block_size], r[block_size];
     uint64_t frames = 0, nonzero = 0;
     double seconds = 0;

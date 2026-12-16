@@ -28,6 +28,7 @@ Running node EngineGenerator/generate.mjs alone writes initial generated
 sources and analysis to EngineGenerator/work/reference/.
 
 Output under engine/ includes partitioned C, CFG and layout JSON, the matching
-LLVM profile, ABI headers, firmware stream and a ready-to-link native library
-under native/. The validation report records PCM and build input hashes.
+LLVM profile, ABI headers and a ready-to-link native library under native/.
+The firmware command words are generated as snow_firmware.c and linked into
+the library. The validation report records PCM and build input hashes.
 See 2HowToBuildMinimalTest.txt for consumer commands.

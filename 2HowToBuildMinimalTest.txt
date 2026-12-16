@@ -13,8 +13,8 @@ or in vs:
 
 mintest links devirus::virus_abi from the native engine package when available.
 Other applications can use find_package(devirus CONFIG REQUIRED) with
-CMAKE_PREFIX_PATH pointing to engine/native. Link devirus::virus_abi and pass
-the path to snow_command_stream_be.bin in VirusConfig.firmware_path.
+CMAKE_PREFIX_PATH pointing to engine/native. Link devirus::virus_abi and set
+VirusConfig.firmware_path to NULL. The native library contains the firmware.
 
 To build the engine from its published C sources instead, configure engine/
 directly or use add_subdirectory with its CMakeLists.txt. To apply PGO to a

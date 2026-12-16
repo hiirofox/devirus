@@ -19,7 +19,7 @@ const sha256 = buffer => createHash('sha256').update(buffer).digest('hex');
 function buildInputs(source) {
     const manifest = readFileSync(join(source, 'sources.cmake'), 'utf8');
     return readdirSync(join(root, 'runtime')).concat(
-        manifest.match(/\w+\.c/g), 'CMakeLists.txt', 'sources.cmake', 'snow_command_stream_be.bin');
+        manifest.match(/\w+\.c/g), 'CMakeLists.txt', 'sources.cmake');
 }
 
 function sourceHash(source) {
@@ -47,10 +47,10 @@ function build(name, mode, configure = []) {
     return dir;
 }
 
-function render(name, mode, capture = true, env = process.env) {
+function render(name, capture = true, env = process.env) {
     const output = join(work, name + '.f32');
     run(join(work, 'build-' + name, 'snow_train' + exe),
-        [join(work, mode, 'snow_command_stream_be.bin'), ...(capture ? [output] : [])], env);
+        capture ? [output] : [], env);
     return output;
 }
 
@@ -58,7 +58,7 @@ function profileLayout() {
     prepare('reference', 'tracked', []);
     build('tracked', 'tracked', ['-DSNOW_TRACK=ON', '-DSNOW_OPT_LEVEL=1']);
     const hits = join(work, 'pc-hits.txt');
-    render('tracked', 'tracked', false, { ...process.env, SNOW_HITS: hits });
+    render('tracked', false, { ...process.env, SNOW_HITS: hits });
     const pages = new Map();
     for (const row of readFileSync(hits, 'utf8').trim().split(/\r?\n/)) {
         const [pc, count] = row.split(' ').map(Number);
@@ -75,8 +75,8 @@ function profileLayout() {
 }
 
 function validate(candidate) {
-    const reference = readFileSync(render('reference', 'reference'));
-    const actual = readFileSync(render(candidate, 'release'));
+    const reference = readFileSync(render('reference'));
+    const actual = readFileSync(render(candidate));
     if (!reference.equals(actual)) {
         const end = Math.min(reference.length, actual.length);
         let byte = 0;
@@ -104,7 +104,7 @@ function pgo() {
     const before = sourceHash(source);
     const dir = build('instrumented', 'release', ['-DSNOW_INSTRUMENT=ON']);
     const raw = join(work, 'snow.profraw');
-    render('instrumented', 'release', false, { ...process.env, LLVM_PROFILE_FILE: raw });
+    render('instrumented', false, { ...process.env, LLVM_PROFILE_FILE: raw });
     const compiler = readFileSync(join(dir, 'CMakeCache.txt'), 'utf8').match(/^CMAKE_C_COMPILER:[^=]+=(.+)$/m)?.[1].trim();
     if (!compiler) throw Error('Clang path is missing from CMakeCache.txt');
     const version = spawnSync(compiler, ['-dumpversion'], { encoding: 'utf8' }).stdout?.trim().split('.')[0];
@@ -144,7 +144,7 @@ function publish() {
     for (const file of files) copyFileSync(join(src, file), join(dst, file));
     copyFileSync(join(work, 'snow.profdata'), join(dst, 'snow.profdata'));
     writeFileSync(join(dst, 'validation.json'), JSON.stringify({
-        pcm, ...meta, firmware: sha256(readFileSync(join(dst, 'snow_command_stream_be.bin')))
+        pcm, ...meta, embeddedFirmwareSourceSha256: sha256(readFileSync(join(dst, 'snow_firmware.c')))
     }, null, 2) + '\n');
     run('cmake', ['--install', join(work, 'build-pgo'), '--prefix', join(dst, 'native')]);
     const previous = dst + '-previous';

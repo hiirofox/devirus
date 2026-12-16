@@ -104,7 +104,7 @@ export function loadFirmware(root) {
         baseWordAddress: bootAddress, paddingWords: 0,
     });
     return {
-        memory, writes,
+        memory, writes, stream,
         readProgram(address) {
             if (address < SNOW_EXTERNAL_BASE) return writes.P[address] ? memory.P[address] : undefined;
             const index = address - SNOW_EXTERNAL_BASE;
