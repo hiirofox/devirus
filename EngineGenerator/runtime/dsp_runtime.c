@@ -145,11 +145,7 @@ static uint32_t displaced_address(uint32_t base, uint32_t modifier, int32_t delt
     uint32_t updated = (base + (uint32_t)delta) & WORD_MASK;
     if (!delta || modifier == WORD_MASK) return updated;
     if (!modifier || modifier > 0x7fff) return UINT32_MAX;
-    uint32_t mask = modifier;
-    mask |= mask >> 1;
-    mask |= mask >> 2;
-    mask |= mask >> 4;
-    mask |= mask >> 8;
+    const uint32_t mask = UINT32_MAX >> __builtin_clz(modifier);
     if (!((uint32_t)delta & mask)) return updated;
     uint32_t lower = base & ~mask;
     uint32_t next = base + (uint32_t)delta;
@@ -165,7 +161,8 @@ uint32_t SnowDisplacedAddress(SnowAotState *state, uint32_t address_reg, int32_t
     return displaced_address(base, modifier, displacement);
 }
 
-static uint32_t *data_cell(SnowAotState *state, uint32_t space, uint32_t address) {
+static inline __attribute__((always_inline)) uint32_t *find_data_cell(
+    SnowAotState *state, uint32_t space, uint32_t address) {
     uint32_t *result = 0;
 #ifdef SNOW_FIXED_ABI_MEMORY
     /* VirusInit owns these complete banks for the lifetime of the engine. */
@@ -187,6 +184,11 @@ static uint32_t *data_cell(SnowAotState *state, uint32_t space, uint32_t address
         SnowAotMemory *view = (space == 2) ? &state->p_memory : &state->memory[space];
         result = view->words && address < view->count ? &view->words[address] : 0;
     }
+    return result;
+}
+
+static uint32_t *data_cell(SnowAotState *state, uint32_t space, uint32_t address) {
+    uint32_t *result = find_data_cell(state, space, address);
     if (!result) {
         /* Diagnostic only: report the failing access through the scratch fields. */
         state->mmio_address = address;
@@ -432,15 +434,19 @@ uint32_t SnowEaAddress(SnowAotState *state, uint32_t ea, uint32_t *next_rn_out) 
     uint32_t mode = (ea >> 3) & 7;
     uint32_t rn = ea & 7;
     uint32_t base = state->registers[16 + rn] & WORD_MASK;
-    uint32_t modifier = state->modifiers[rn] & WORD_MASK;
     if (state->sr & (COMPATIBILITY | 0x20000)) return UINT32_MAX;
+    if (mode == 4) {
+        if (next_rn_out) *next_rn_out = base;
+        return base;
+    }
+    uint32_t modifier = state->modifiers[rn] & WORD_MASK;
 
     int32_t delta = 0;
     if (mode == 0) delta = -((int32_t)(state->registers[24 + rn] << 8) >> 8);
     else if (mode == 1 || mode == 5) delta = (int32_t)(state->registers[24 + rn] << 8) >> 8;
     else if (mode == 2 || mode == 7) delta = -1;
     else if (mode == 3) delta = 1;
-    else if (mode != 4) return UINT32_MAX;
+    else return UINT32_MAX;
 
     uint32_t updated;
     if (!modifier && mode <= 1) {
@@ -532,17 +538,8 @@ int SnowMemoryEa(SnowAotState *state, uint32_t ea, uint32_t space, uint32_t writ
     return SNOW_AOT_BUDGET;
 }
 
-int SnowMemoryLong(SnowAotState *state, uint32_t ea_or_addr, uint32_t is_ea,
-                   uint32_t write, uint32_t lll) {
-    if (state->sr & (COMPATIBILITY | 0x20000u)) return SNOW_AOT_UNSUPPORTED;
-    uint32_t next_rn = 0;
-    uint32_t reg = ea_or_addr & 7u;
-    uint32_t addr = is_ea ? SnowEaAddress(state, ea_or_addr, &next_rn) : (ea_or_addr & WORD_MASK);
-    if (addr == UINT32_MAX) return SNOW_AOT_UNSUPPORTED;
-    uint32_t *xcell = data_cell(state, 0, addr);
-    uint32_t *ycell = data_cell(state, 1, addr);
-    if (!xcell || !ycell) return SNOW_AOT_UNMAPPED;
-    if (is_ea && (ea_or_addr >> 3) != 5u) state->registers[16u + reg] = next_rn;
+static inline __attribute__((always_inline)) int transfer_long(
+    SnowAotState *state, uint32_t *xcell, uint32_t *ycell, uint32_t write, uint32_t lll) {
     if (write) {
         uint32_t xval = 0, yval = 0;
         switch (lll) {
@@ -633,4 +630,18 @@ int SnowMemoryLong(SnowAotState *state, uint32_t ea_or_addr, uint32_t is_ea,
         }
         return 0;
     }
+}
+
+int SnowMemoryLong(SnowAotState *state, uint32_t ea_or_addr, uint32_t is_ea,
+                   uint32_t write, uint32_t lll) {
+    if (state->sr & (COMPATIBILITY | 0x20000u)) return SNOW_AOT_UNSUPPORTED;
+    uint32_t next_rn = 0;
+    uint32_t reg = ea_or_addr & 7u;
+    uint32_t addr = is_ea ? SnowEaAddress(state, ea_or_addr, &next_rn) : (ea_or_addr & WORD_MASK);
+    if (addr == UINT32_MAX) return SNOW_AOT_UNSUPPORTED;
+    uint32_t *xcell = data_cell(state, 0, addr);
+    uint32_t *ycell = data_cell(state, 1, addr);
+    if (!xcell || !ycell) return SNOW_AOT_UNMAPPED;
+    if (is_ea && (ea_or_addr >> 3) != 5u) state->registers[16u + reg] = next_rn;
+    return transfer_long(state, xcell, ycell, write, lll);
 }

@@ -55,7 +55,7 @@ function emitMacC(lines, i, checkMode = true) {
         `    int64_t macsrc1_${id} = (int64_t)((int32_t)(state->registers[${regs[1]}] << 8) >> 8);`,
         `    uint64_t macold56_${id} = state->accumulators[${(i.alu >>> 3) & 1}] & UINT64_C(0x00ffffffffffffff);`,
         `    int64_t macsigned_${id} = ${signExtend(`macold56_${id}`, 56)};`,
-        `    int64_t frac_${id} = (macsrc0_${id} * macsrc1_${id}) << 1;`,
+        `    int64_t frac_${id} = (macsrc0_${id} * macsrc1_${id}) * 2;`,
         `    int64_t sum_${id} = ${i.alu & 2 ? `macsigned_${id}` : '0'} ${i.alu & 4 ? '-' : '+'} frac_${id};`,
         `    uint64_t accout_${id} = (uint64_t)sum_${id} & UINT64_C(0x00ffffffffffffff);`
     );
@@ -80,6 +80,8 @@ function emitMacC(lines, i, checkMode = true) {
         `    int64_t sumwrap_${id} = ${signExtend(`accout_${id}`, 56)};`,
         `    uint32_t newsr_${id} = state->sr & 0xffffc1u;`,
         `    if (sum_${id} != sumwrap_${id}) newsr_${id} |= 66u;`,
+        '    /* snow-ccr-nzue-begin */',
+        `    /* snow-nzue-result accout_${id} */`,
         `    if (accout_${id} == 0) newsr_${id} |= 4u;`,
         `    if (sumwrap_${id} < 0) newsr_${id} |= 8u;`,
         `    unsigned fraction_${id} = 47u + ((state->sr >> 10) & 1u) - ((state->sr >> 11) & 1u);`,
@@ -87,6 +89,7 @@ function emitMacC(lines, i, checkMode = true) {
         `    if (extbound_${id} > 1) newsr_${id} |= 32u;`,
         `    uint64_t pair_${id} = (accout_${id} >> (fraction_${id} - 1u)) & 3u;`,
         `    if (((pair_${id} + 1u) & 3u) < 2u) newsr_${id} |= 16u;`,
+        '    /* snow-ccr-nzue-end */',
         `    state->accumulators[${(i.alu >>> 3) & 1}] = accout_${id};`,
         `    state->sr = newsr_${id};`
     );
@@ -98,12 +101,15 @@ function emitAccFlagsC(lines, id, srExpr, sumExpr, clearCarry = false) {
         `    int64_t sumwrap_${id} = ${signExtend(`accout_${id}`, 56)};`,
         `    uint32_t newsr_${id} = (${srExpr}) & ${clearCarry ? '0xffffc0u' : '0xffffc1u'};`,
         `    if ((${sumExpr}) != sumwrap_${id}) newsr_${id} |= 66u;`,
+        '    /* snow-ccr-nzue-begin */',
+        `    /* snow-nzue-result accout_${id} */`,
         `    if (accout_${id} == 0) newsr_${id} |= 4u;`,
         `    if (sumwrap_${id} < 0) newsr_${id} |= 8u;`,
         `    unsigned fraction_${id} = 47u + (((${srExpr}) >> 10) & 1u) - (((${srExpr}) >> 11) & 1u);`,
         `    if ((uint64_t)((sumwrap_${id} >> fraction_${id}) + 1) > 1) newsr_${id} |= 32u;`,
         `    uint64_t pair_${id} = (accout_${id} >> (fraction_${id} - 1u)) & 3u;`,
-        `    if (((pair_${id} + 1u) & 3u) < 2u) newsr_${id} |= 16u;`
+        `    if (((pair_${id} + 1u) & 3u) < 2u) newsr_${id} |= 16u;`,
+        '    /* snow-ccr-nzue-end */'
     );
 }
 
@@ -346,6 +352,17 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
     const linearEa = (ea, reg) => !verify && Number.isInteger(ea) && ((ea >> 3) & 7) !== 6 && reg >= 4 && reg < 32;
     const memoryEa = (ea, space, write, reg) =>
         `${space < 2 && linearEa(ea, reg) ? 'SnowMemoryEaLinear' : 'SnowMemoryEa'}(state, ${ea}u, ${space}u, ${write ? 1 : 0}u, ${reg}u)`;
+    const guardDataCell = (view, index) => {
+        const check = `    if (!state->memory[${view}].words || state->memory[${view}].count <= ${index}u) goto unmapped;`;
+        const fixedRange = !verify && index >= 0 && index < (view === 2 ? 0xe0000 : 0x20000);
+        return fixedRange ? ['#ifndef SNOW_FIXED_ABI_MEMORY', check, '#endif'] : [check];
+    };
+    const ccrLinearOps = new Set(['alu', 'mac', 'mul-imm']);
+    const loopBatchOps = new Set([
+        'nop', 'alu', 'mac', 'mul-imm', 'inc-dec', 'imm-alu', 'acc-shift-imm', 'acc-shift-reg',
+        'parallel-mem-reg', 'parallel-immediate', 'move-xy', 'memory-long',
+    ]);
+    const macLoopOps = new Set(['mac', 'parallel-immediate', 'parallel-mem-reg', 'move-xy', 'memory-ea', 'memory-long']);
     const lines = [
         '#include "snow_aot.h"',
         '#include <stdint.h>',
@@ -754,7 +771,7 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
                 const view = shared ? 2 : space === 'X' ? 0 : 1;
                 const index = shared ? address - SNOW_EXTERNAL_BASE : address;
                 lines.push(
-                    `    if (!state->memory[${view}].words || state->memory[${view}].count <= ${index}u) goto unmapped;`,
+                    ...guardDataCell(view, index),
                     `    uint32_t *cell_${id} = &state->memory[${view}].words[${index}u];`
                 );
                 if (access === 'read') {
@@ -831,10 +848,12 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
                 }
             } else if (i.isEa) {
                 if (i.write) {
+                    if (linearEa(i.ea, i.registerCode)) lines.push('#ifndef SNOW_LINEAR_EA_FAST_PATH');
                     lines.push(
                         `    uint32_t pmraddr_${id} = SnowEaAddress(state, ${i.ea}u, NULL);`,
                         `    if (pmraddr_${id} == UINT32_MAX || ${symbol}WriteBlocked(state, pmraddr_${id})) goto unsupported;`
                     );
+                    if (linearEa(i.ea, i.registerCode)) lines.push('#endif');
                 }
                 lines.push(
                     `    int pmrst_${id} = ${memoryEa(i.ea, i.space === 'Y' ? 1 : 0, i.write, i.registerCode)};`,
@@ -854,13 +873,13 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
                         );
                     } else {
                         lines.push(
-                            `    if (!state->memory[${view}].words || state->memory[${view}].count <= ${index}u) goto unmapped;`,
+                            ...guardDataCell(view, index),
                             `    state->memory[${view}].words[${index}u] = state->registers[${i.registerCode}] & 0xffffffu;`
                         );
                     }
                 } else {
                     lines.push(
-                        `    if (!state->memory[${view}].words || state->memory[${view}].count <= ${index}u) goto unmapped;`,
+                        ...guardDataCell(view, index),
                         `    uint32_t pmrval_${id} = state->memory[${view}].words[${index}u] & 0xffffffu;`
                     );
                     if (i.registerCode >= 14) {
@@ -952,16 +971,20 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
             const anyWrite = i.xWrite || i.yWrite;
             if (anyWrite && i.mac) lines.push('    if ((state->sr & 0x126000u) != 0) goto unsupported;');
             if (i.xWrite) {
+                if (!i.yWrite && linearEa(i.xEa, i.xReg)) lines.push('#ifndef SNOW_LINEAR_EA_FAST_PATH');
                 lines.push(
                     `    uint32_t xyxaddr_${id} = SnowEaAddress(state, ${i.xEa}u, NULL);`,
                     `    if (xyxaddr_${id} == UINT32_MAX || ${symbol}WriteBlocked(state, xyxaddr_${id})) goto unsupported;`
                 );
+                if (!i.yWrite && linearEa(i.xEa, i.xReg)) lines.push('#endif');
             }
             if (i.yWrite) {
+                if (!i.xWrite && linearEa(i.yEa, i.yReg)) lines.push('#ifndef SNOW_LINEAR_EA_FAST_PATH');
                 lines.push(
                     `    uint32_t xyyaddr_${id} = SnowEaAddress(state, ${i.yEa}u, NULL);`,
                     `    if (xyyaddr_${id} == UINT32_MAX || ${symbol}WriteBlocked(state, xyyaddr_${id})) goto unsupported;`
                 );
+                if (!i.xWrite && linearEa(i.yEa, i.yReg)) lines.push('#endif');
             }
             if (i.xWrite) {
                 lines.push(
@@ -1103,6 +1126,16 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
             `    if (state->instructions_left == 0) goto suspend;`,
             `    state->instructions_left--;`
         );
+        if (!verify && i.flow === 'next' && !i.patches && !i.patch && !i.jumpTable) {
+            const dataMove = i.operation === 'memory-ea' || i.operation === 'parallel-mem-reg';
+            if ((!dataMove || i.registerCode < 32) && (loopBatchOps.has(i.operation) || dataMove)) {
+                lines.push('    /* snow-loop-batch */');
+                if ((i.mac || i.operation === 'mac') && macLoopOps.has(i.operation)) {
+                    lines.push('    /* snow-mac-loop */');
+                }
+            }
+            if (ccrLinearOps.has(i.operation)) lines.push('    /* snow-ccr-linear */');
+        }
         if (i.jumpTable) {
             lines.push('    if (SnowProgramWord(state, ' + id + 'u) != ' + i.opcode + 'u) goto unsupported;',
                 '    switch (SnowProgramWord(state, ' + (Number(id) + 1) + 'u)) {',

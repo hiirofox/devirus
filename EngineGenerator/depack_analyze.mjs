@@ -31,11 +31,12 @@ function run(command, args, env = process.env) {
     if (r.error || r.status !== 0) throw Error(`${command} ${args.join(' ')}: ${r.error ?? r.status ?? r.signal}`);
 }
 
-function prepare(mode, name = mode, pages = hotPages) {
+function prepare(mode, name = mode, pages = hotPages, pcProfile) {
     const source = join(work, name);
     run(process.execPath, [join(root, 'generate.mjs'), mode, source]);
     run(process.execPath, [join(root, 'split/split.mjs'), join(source, 'snow.c'), source, '16',
         ...pages.map(String), ...(mode === 'release' ? ['--blocks'] : []),
+        ...(pcProfile ? ['--pc-profile=' + pcProfile] : []),
         ...(name === 'tracked' ? ['--track'] : [])]);
 }
 
@@ -70,7 +71,7 @@ function profileLayout() {
 
     const selected = ranked.slice(0, hotPages.length).map(([page]) => page);
 
-    prepare('release', 'release', selected);
+    prepare('release', 'release', selected, hits);
     writeFileSync(join(work, 'release', 'hotness.json'), JSON.stringify({ selected, pages: ranked }, null, 2) + '\n');
 }
 
