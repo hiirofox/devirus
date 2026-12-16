@@ -1,0 +1,385 @@
+import { deferNzue, keepsDeferredNzue, nzue, pendingNzue, publishNzue } from './ccr.mjs';
+import { emitPreflight, lowerInstruction, regionState } from './regions.mjs';
+import { planGraphRam } from './graph_ram.mjs';
+
+const materialize = `${publishNzue(true)}snow_ccr_pending = 0; `;
+const test = condition => `snow_graph_condition(snow_regs.sr, snow_ccr_pending, snow_ccr_acc, ${condition}u)`;
+const localTest = condition => test(condition).replace('snow_regs.sr', 'state->sr');
+
+function getBodies({ pc, rawCode }) {
+    const starts = [...rawCode.matchAll(new RegExp(`^pc${pc}(?:_(\\d+))?: \\{\\n`, 'gm'))];
+    return new Map(starts.map((match, index) => {
+        const body = rawCode.slice(match.index + match[0].length, starts[index + 1]?.index);
+        const charged = body.match(/^    state->pc = \d+;\n    if \(state->instructions_left == 0\) goto suspend;\n    state->instructions_left--;\n([\s\S]*)\}\s*$/);
+        return [match[1] === undefined ? undefined : Number(match[1]), charged?.[1]];
+    }));
+}
+
+function lowerFlagBody(i, body) {
+    if (i.operation === 'tcc' || i.operation === 'ifcc') {
+        const prefix = body.match(/^    uint32_t ((?:tcc)?sr_\d+) = state->sr;\n    uint32_t (?:tcc)?nv_\d+ = [^\n]+;\n    if \([^\n]+\) \{\n/);
+        if (!prefix || !body.endsWith('    }\n')) return;
+        const snapshot = i.operation === 'ifcc' && !i.updateCcr;
+        const restore = `        state->sr = ${prefix[1]};\n`;
+        let inner = body.slice(prefix[0].length, -'    }\n'.length);
+        if (snapshot && !inner.endsWith(restore)) return;
+        if (snapshot) inner = inner.slice(0, -restore.length);
+        const commit = inner.indexOf('state->sr =');
+        const escapesAfterFlags = snapshot && commit >= 0 && /\b(?:goto|return)\b/.test(inner.slice(commit));
+        const lazy = !escapesAfterFlags && keepsDeferredNzue(inner);
+        if (lazy) inner = snapshot ? inner.replace(nzue, '') : deferNzue(inner);
+        return {
+            materialize: !lazy,
+            body: (snapshot ? `    uint32_t ${prefix[1]} = state->sr;\n` : '') +
+                `    if (${localTest(i.condition)}) {\n` + inner + (snapshot ? restore : '') + '    }\n',
+        };
+    }
+    const lazy = keepsDeferredNzue(body);
+    return { materialize: !lazy, body: lazy ? deferNzue(body) : body };
+}
+
+function lowerVariant(i, body) {
+    if (!body || i.jumpTable) return;
+    if (i.operation === 'conditional' || i.operation === 'conditional-call') {
+        const [taken, next] = i.successors;
+        // The cache cannot cross a stack mutation or arbitrary callee. The
+        // untaken arm still belongs to the region and charges one instruction.
+        const expected = i.operation === 'conditional'
+            ? `goto pc${taken}; else goto pc${next};`
+            : `} else goto pc${next};`;
+        if (!body.trimEnd().endsWith(expected)) return;
+        return { next, taken: i.operation === 'conditional' ? taken : undefined,
+            condition: i.condition, call: i.operation === 'conditional-call' };
+    }
+    if (i.flow !== 'next' && i.operation !== 'jump') return;
+    const boundary = body.match(/^    uint32_t bnd_\d+ = SnowDoBoundary\(state, (\d+)\);\n    switch \(bnd_\d+\) \{\n[\s\S]+\n    }\n$/m);
+    if (boundary) body = body.slice(0, boundary.index);
+    else {
+        const exit = `    goto pc${i.successors[0]};\n`;
+        if (!body.endsWith(exit)) return;
+        body = body.slice(0, -exit.length);
+    }
+    const checked = body.replace(/\bgoto (?:unsupported|unmapped);/g, '')
+        .replace(/if \((\w+) != 0\) return \1;/g, '');
+    if (/\b(?:goto|return)\b/.test(checked)) return;
+    const lowered = lowerFlagBody(i, body);
+    if (!lowered) return;
+    const op = lowerInstruction(i, lowered.body);
+    if (op) return { op, materialize: lowered.materialize,
+        next: i.successors[0], boundary: boundary ? Number(boundary[1]) : undefined };
+}
+
+function successors(node, loop) {
+    return [...new Set([...node.variants.values()].flatMap(variant => {
+        if (!variant) return [];
+        if (variant.boundary !== undefined) return variant.boundary === loop?.last ? [loop.first] : [];
+        return [variant.next, variant.taken].filter(pc => pc !== undefined);
+    }))];
+}
+
+const bounds = { minimum: 12, loop: 96, forward: 52, segment: 24 };
+
+function reachable(seed, candidates, loop, weight, limit) {
+    const selected = new Map();
+    const queue = new Map([[seed, weight(seed)]]);
+    while (queue.size && selected.size < limit) {
+        const [pc] = [...queue].reduce((a, b) => a[1] >= b[1] ? a : b);
+        queue.delete(pc);
+        const node = candidates.get(pc);
+        if (!node || selected.has(pc)) continue;
+        selected.set(pc, node);
+        for (const next of successors(node, loop)) {
+            if (candidates.has(next) && !selected.has(next)) queue.set(next, weight(next, pc));
+        }
+    }
+    return selected;
+}
+
+function segments(nodes, entrances, loop) {
+    const incoming = new Map();
+    const leaders = new Set(entrances);
+    for (const [pc, node] of nodes) {
+        const next = successors(node, loop);
+        for (const target of next) {
+            if (!nodes.has(target)) continue;
+            incoming.set(target, (incoming.get(target) ?? 0) + 1);
+            const single = node.variants.size === 1 ? node.variants.values().next().value : undefined;
+            if (!single || single.condition !== undefined || single.boundary !== undefined || target <= pc) leaders.add(target);
+        }
+    }
+    for (const pc of nodes.keys()) if (incoming.get(pc) !== 1) leaders.add(pc);
+    const assigned = new Set();
+    const groups = [];
+    for (const first of [...leaders, ...nodes.keys()]) {
+        if (assigned.has(first)) continue;
+        const group = [];
+        let pc = first;
+        while (nodes.has(pc) && !assigned.has(pc) && group.length < bounds.segment) {
+            const node = nodes.get(pc);
+            group.push(node);
+            assigned.add(pc);
+            const single = node.variants.size === 1 ? node.variants.values().next().value : undefined;
+            if (!single || single.condition !== undefined || single.boundary !== undefined || leaders.has(single.next)) break;
+            pc = single.next;
+        }
+        groups.push(group);
+    }
+    return groups;
+}
+
+function budgetBounds(graph) {
+    const { nodes, entrances } = graph;
+    const costs = new Map();
+    function remaining(pc) {
+        if (!nodes.has(pc)) return 0;
+        if (costs.has(pc)) return costs.get(pc);
+        // A normal guest branch cycle needs a bounded check at each segment.
+        // A DO backedge has its own check and is excluded from this traversal.
+        costs.set(pc, Infinity);
+        const edges = successors(nodes.get(pc));
+        const cost = 1 + Math.max(0, ...edges.map(remaining));
+        costs.set(pc, cost);
+        return cost;
+    }
+    const budgets = new Map(entrances.map(pc => [pc, remaining(pc)]));
+    return [...budgets.values()].every(Number.isFinite) ? budgets : undefined;
+}
+
+function shortestBackedge(graph) {
+    const { nodes, loop } = graph;
+    const costs = new Map();
+    function remaining(pc) {
+        if (!nodes.has(pc)) return Infinity;
+        if (costs.has(pc)) return costs.get(pc);
+        costs.set(pc, Infinity);
+        const choices = [...nodes.get(pc).variants.values()].flatMap(variant => {
+            if (!variant) return [];
+            if (variant.boundary !== undefined) return variant.boundary === loop.last ? [0] : [];
+            return [remaining(variant.next), remaining(variant.taken)];
+        });
+        const cost = 1 + Math.min(...choices);
+        costs.set(pc, cost);
+        return cost;
+    }
+    return remaining(loop.first);
+}
+
+function segmentPrefixes({ groups, entrances, loop }) {
+    const chunks = new Map(groups.map(group => [group[0].pc, group]));
+    const inputs = new Map();
+    for (const group of groups) {
+        for (const target of successors(group.at(-1), loop)) {
+            if (!chunks.has(target)) continue;
+            if (!inputs.has(target)) inputs.set(target, []);
+            inputs.get(target).push(group);
+        }
+    }
+    const prefixes = new Map(entrances.map(pc => [pc, 0]));
+    function prefix(pc) {
+        if (prefixes.has(pc)) return prefixes.get(pc);
+        prefixes.set(pc, 0);
+        const incoming = inputs.get(pc);
+        if (incoming?.length === 1) {
+            const predecessor = incoming[0];
+            prefixes.set(pc, prefix(predecessor[0].pc) + predecessor.length);
+        }
+        return prefixes.get(pc);
+    }
+    for (const pc of chunks.keys()) prefix(pc);
+    return prefixes;
+}
+
+export function planGraphs(entries, instructions, predecessors, returnPcs, page, profile, hotEnough) {
+    const candidates = new Map();
+    const allEntries = new Set(entries.map(({ pc }) => pc));
+    for (const entry of entries) {
+        const i = instructions.get(entry.pc);
+        if (!i || !hotEnough(i.pc, 0.000003)) continue;
+        const bodies = getBodies(entry);
+        const patched = !!i.patches;
+        const variants = new Map([i, ...(i.patches ?? [])].map(variant => {
+            const opcode = patched ? variant.opcode : undefined;
+            return [opcode, lowerVariant(variant, bodies.get(opcode))];
+        }));
+        if ([...variants.values()].some(Boolean)) candidates.set(i.pc, { pc: i.pc, patched, variants });
+    }
+    const hits = pc => profile?.hits.get(pc) ?? 0;
+    const weight = (to, from) => profile?.edges.get(`${from}:${to}`) ?? hits(to);
+    const options = [];
+
+    const loops = [...instructions.values()].filter(i => i.operation === 'do' &&
+        (i.successors[0] >>> 9) === page && (i.loopEnd >>> 9) === page && hotEnough(i.successors[0], 0.00006));
+    for (const i of loops.sort((a, b) => hits(b.successors[0]) - hits(a.successors[0]))) {
+        const first = i.successors[0];
+        const last = i.loopEnd;
+        const loop = { first, last };
+        // Keep the rare arms on the exact page. Their register writes and
+        // worst-case costs then do not constrain the native loop's RAM proof.
+        const floor = hits(first) / 32;
+        const inside = new Map([...candidates].filter(([pc, node]) => pc >= first && pc <= last && hits(pc) >= floor &&
+            [...node.variants.values()].some(variant => variant && (variant.boundary === undefined || variant.boundary === last))));
+        if (![...inside.values()].some(node => [...node.variants.values()].some(v => v?.boundary === last))) continue;
+        const reachableFromHead = reachable(first, inside, loop, weight, bounds.loop);
+        if (reachableFromHead.size < bounds.minimum || ![...reachableFromHead.values()].some(node =>
+            [...node.variants.values()].some(variant => variant?.condition !== undefined))) continue;
+        // Include hot reentries after the exact call/return path in the same
+        // loop frame. A patched call arm may be the only predecessor on input.
+        const nodes = inside.size <= bounds.loop ? inside : reachableFromHead;
+        const entrances = [...nodes.keys()].filter(pc => pc === first || returnPcs.has(pc) ||
+            (predecessors.get(pc) ?? []).some(from => !nodes.has(from)));
+        options.push({ first, loop, nodes, entrances });
+        for (const pc of nodes.keys()) candidates.delete(pc);
+        if (options.length === 2) break;
+    }
+
+    if (profile) {
+        const starts = [...candidates.keys()].filter(pc => hotEnough(pc, 0.0003)).sort((a, b) => hits(b) - hits(a));
+        for (const first of starts) {
+            if (!candidates.has(first)) continue;
+            const eligible = new Map([...candidates].filter(([pc, node]) =>
+                hits(pc) >= hits(first) * 0.025 && ![...node.variants.values()].some(v => v?.boundary !== undefined)));
+            const nodes = reachable(first, eligible, undefined, weight, bounds.forward);
+            if (nodes.size < bounds.minimum || ![...nodes.values()].some(node =>
+                [...node.variants.values()].some(v => v?.condition !== undefined))) continue;
+            options.push({ first, nodes, entrances: [first] });
+            for (const pc of nodes.keys()) candidates.delete(pc);
+            if (options.length === 3) break;
+        }
+    }
+    return options.map(option => ({ ...option, allEntries, groups: segments(option.nodes, option.entrances, option.loop) }));
+}
+
+export function emitGraph(graph, exactEntries, edgeHits) {
+    const { first, loop, groups, entrances, nodes, allEntries } = graph;
+    const label = (pc, banked) => `snow_graph_${first}_${pc}${banked ? '_ram' : ''}`;
+    const sideExit = `snow_graph_${first}_exit`;
+    const budgets = budgetBounds(graph);
+    const prefixes = budgets ? segmentPrefixes(graph) : undefined;
+    const retries = new Set();
+    const ops = [...nodes.values()].flatMap(node =>
+        [...node.variants.values()].flatMap(variant => variant?.op ? [variant.op] : []));
+    const { init, commit } = regionState(ops);
+    const shortestTrip = budgets && loop ? shortestBackedge(graph) : 0;
+    const ram = budgets && loop && Number.isFinite(shortestTrip) ? planGraphRam(ops, loop, shortestTrip) : undefined;
+    const publish = () => `${publishNzue(true)}${commit}` +
+        (loop ? 'state->lc = snow_lc; ' : '') +
+        'state->instructions_left = snow_left; ';
+    // Straight-through edges share a compile-time instruction prefix. Only
+    // a join, loop backedge or observable exit settles the accumulated cost.
+    const charge = cost => cost === 0 ? '' : `snow_left ${cost < 0 ? '+=' : '-='} ${Math.abs(cost)}u; `;
+    const exact = (pc, cost = 0) => {
+        exactEntries.add(pc);
+        retries.add(pc);
+        return `snow_exit_pc = ${pc}u; ${charge(cost)}snow_status = -1; goto ${sideExit};`;
+    };
+    const leave = pc => allEntries.has(pc) ? `goto pc${pc};` :
+        `state->pc = ${pc}u; return snow_left ? SNOW_CONTINUE : SNOW_AOT_BUDGET;`;
+    const edge = (pc, banked, finished) => nodes.has(pc) ?
+        `${prefixes?.get(pc) === finished ? '' : charge(finished)}goto ${label(pc, banked)};` :
+        `${charge(finished)}${publish()}${leave(pc)}`;
+    const body = (variant, pc, cost, terminal, banked) => {
+        if (!variant || (variant.boundary !== undefined && variant.boundary !== loop?.last)) return exact(pc, cost);
+        if (variant.condition !== undefined) {
+            let condition = test(variant.condition);
+            const taken = edgeHits?.get(`${pc}:${variant.taken}`) ?? 0;
+            const next = edgeHits?.get(`${pc}:${variant.next}`) ?? 0;
+            if (taken > 9 * next) condition = `__builtin_expect(${condition}, 1)`;
+            if (next > 9 * taken && !variant.call) condition = `__builtin_expect(${condition}, 0)`;
+            return `if (${condition}) { ${variant.call ? exact(pc, cost) : edge(variant.taken, banked, cost + 1)} }\n` +
+                edge(variant.next, banked, cost + 1);
+        }
+        const exit = status => `snow_exit_pc = ${pc}u; ${charge(cost + 1)}` +
+            `snow_status = ${status}; goto ${sideExit};`;
+        const code = (variant.op.accesses.length ?
+            emitPreflight(variant.op.accesses, exact(pc, cost), banked ? ram.preflight : undefined) : '') +
+            (variant.materialize ? materialize : '') + (banked ? ram.update(variant.op) : variant.op.body)
+                .replace(/\bgoto (unsupported|unmapped);/g, (_, status) => `do { ${exit(status === 'unsupported' ?
+                    'SNOW_AOT_UNSUPPORTED' : 'SNOW_AOT_UNMAPPED')} } while (0);`)
+                .replace(/\breturn (\w+);/g, (_, status) => `do { ${exit(status)} } while (0);`);
+        if (variant.boundary !== undefined) return code + charge(cost + 1) +
+            '    if (snow_lc > 1u) { --snow_lc; ' + (budgets ?
+                `if (snow_left < ${budgets.get(loop.first)}u) { ${publish()}${leave(loop.first)} } ` : '') +
+            `goto ${label(loop.first, banked)}; }\n` +
+            `${publish()}SnowDoBoundary(state, ${loop.last}u); ${leave(loop.last + 1)}`;
+        return code + (terminal ? edge(variant.next, banked, cost + 1) : '');
+    };
+
+    const snapshots = [...nodes.values()].filter(node => node.patched && node.pc < 0x20000);
+    let code = `snow_graph_${first}: {\n` + init + pendingNzue +
+        '    uint32_t snow_left = state->instructions_left;\n    uint32_t snow_exit_pc;\n    int snow_status;\n' +
+        (loop ? '    uint32_t snow_lc = state->lc;\n' : '') +
+        snapshots.map(({ pc }) => `    const uint32_t snow_opcode_${pc} = SnowProgramWord(state, ${pc}u);\n`).join('');
+    function dispatch(banked) {
+        if (entrances.length === 1) return `    goto ${label(first, banked)};\n`;
+        return '    switch (snow_graph_entry) {\n' +
+            entrances.map(pc => `    case ${pc}u: goto ${label(pc, banked)};\n`).join('') + '    default: goto unsupported;\n    }\n';
+    }
+    function emitGroups(banked) {
+        let output = '';
+        for (const group of groups) {
+            const head = group[0].pc;
+            output += `${label(head, banked)}:;\n`;
+            if (!budgets) output += `    if (snow_left < ${group.length}u) { ${exact(head)} }\n` +
+                `    ${charge(group.length)}\n`;
+            for (const [index, node] of group.entries()) {
+                const cost = (prefixes?.get(head) ?? -group.length) + index;
+                output += '    {\n';
+                if (node.patched) {
+                    const opcode = node.pc < 0x20000 ? `snow_opcode_${node.pc}` : `SnowProgramWord(state, ${node.pc}u)`;
+                    output += `    switch (${opcode}) {\n`;
+                    for (const [word, variant] of node.variants) {
+                        if (word === node.variants.keys().next().value) output += '    case UINT32_MAX:\n';
+                        output += `    case ${word}u: {\n${body(variant, node.pc, cost, true, banked)}\n    }\n`;
+                    }
+                    output += `    default: { ${exact(node.pc, cost)} }\n    }\n`;
+                } else output += body(node.variants.get(undefined), node.pc, cost, index === group.length - 1, banked);
+                output += '\n    }\n';
+            }
+        }
+        return output;
+    }
+    if (ram) code += ram.header + `    if (${ram.guard}) {\n${dispatch(true)}    }\n`;
+    code += dispatch(false) + emitGroups(false);
+    if (ram) code += emitGroups(true);
+    code += `${sideExit}:;\n${publish()}state->pc = snow_exit_pc;\n` +
+        '    if (snow_status >= 0) return snow_status;\n    switch (snow_exit_pc) {\n' +
+        [...retries].map(pc => `    case ${pc}u: goto snow_exact_${pc};\n`).join('') +
+        '    default: goto unsupported;\n    }\n}\n';
+    const enter = pc => {
+        const frame = loop ? ` && (state->sr & 0x8000u) && state->la == ${loop.last}u && state->lc && ` +
+            `(state->sp & 15u) >= 2u && state->sc >= 2u && (state->stack[state->sp & 15u] >> 24) == ${loop.first}u` : '';
+        return `    if (state->instructions_left >= ${Math.max(4, budgets?.get(pc) ?? 0)}u${frame}) { ` +
+            (entrances.length > 1 ? `snow_graph_entry = ${pc}u; ` : '') + `goto snow_graph_${first}; }\n`;
+    };
+    return { code, enter, budgets, ramSlots: ram?.slots ?? 0 };
+}
+
+export const graphHelpers = `
+static inline __attribute__((always_inline)) int snow_graph_condition(
+    uint32_t sr, int pending, uint64_t acc, unsigned condition) {
+    const unsigned base = condition & 7u;
+    const unsigned n = pending ? (unsigned)(acc >> 55) : (sr >> 3) & 1u;
+    const unsigned z = pending ? acc == 0 : (sr >> 2) & 1u;
+    const unsigned nv = n ^ ((sr >> 1) & 1u);
+    int take;
+    switch (base) {
+    case 0: take = !(sr & 1u); break;
+    case 1: take = !nv; break;
+    case 2: take = !z; break;
+    case 3: take = !n; break;
+    case 4:
+    case 5: {
+        const unsigned fraction = 47u + ((sr >> 10) & 1u) - ((sr >> 11) & 1u);
+        const int64_t signed_acc = (int64_t)(acc << 8) >> 8;
+        const int e = pending ? (uint64_t)((signed_acc >> fraction) + 1) > 1 : (sr & 32u) != 0;
+        const unsigned pair = (acc >> (fraction - 1u)) & 3u;
+        const int u = pending ? ((pair + 1u) & 3u) < 2u : (sr & 16u) != 0;
+        take = base == 5 ? !e : e || u || z;
+        break;
+    }
+    case 6: take = !(sr & 64u); break;
+    default: take = !(nv | z); break;
+    }
+    return take != (condition >= 8u);
+}
+`;

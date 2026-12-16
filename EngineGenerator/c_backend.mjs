@@ -397,6 +397,7 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
         'int SnowVerifyInstruction(SnowAotState *state, uint32_t address, uint32_t opcode, uint32_t extension);',
         'int SnowMemoryLong(SnowAotState *state, uint32_t ea_or_addr, uint32_t is_ea, uint32_t write, uint32_t lll);',
         'void SnowChargeRep(SnowAotState *state, uint32_t count);',
+        'void SnowRepeatDiv(SnowAotState *state, unsigned acc, unsigned src, uint32_t count);',
         'uint32_t SnowBeginRun(SnowAotState *state, uint32_t budget);',
         '',
         ...(() => {
@@ -1100,7 +1101,7 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
                 `    uint64_t divdbit_${id} = (divd_${id} >> 55) & 1u;`,
                 `    uint64_t divsbit_${id} = (uint64_t)(divs_${id} < 0 ? 1 : 0);`,
                 `    uint64_t divsh_${id} = ((divd_${id} << 1) | (state->sr & 1u)) & UINT64_C(0x00ffffffffffffff);`,
-                `    int64_t divssh_${id} = divs_${id} << 24;`,
+                `    int64_t divssh_${id} = divs_${id} * INT64_C(0x1000000);`,
                 `    uint64_t divout_${id} = ((divdbit_${id} ^ divsbit_${id}) ? (divsh_${id} + (uint64_t)divssh_${id}) : (divsh_${id} - (uint64_t)divssh_${id})) & UINT64_C(0x00ffffffffffffff);`,
                 `    state->accumulators[${d}] = divout_${id};`,
                 `    uint32_t divc_${id} = (uint32_t)(((divout_${id} >> 55) & 1u) ^ 1u);`,
@@ -1327,6 +1328,12 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
                 : `${i.repCount}u`;
             lines.push(`    uint32_t rep_limit_${id} = ${repCountExpr};`);
             const op = i.repBody;
+            if (!verify && op.operation === 'div') {
+                lines.push(`    SnowRepeatDiv(state, ${op.divDstAcc}u, ${op.divSrcReg}u, rep_limit_${id});`,
+                    `    SnowChargeRep(state, rep_limit_${id});`, `    state->pc = ${after};`,
+                    `    if (!state->instructions_left) goto suspend;`, `    goto ${label(after)};`, `}`);
+                continue;
+            }
             const repMode = (op.ea >> 3) & 7;
             // The repeated register must not supply the address for the next iteration.
             const fastMemory = op.operation === 'memory-ea' && !op.mac && !op.alu &&

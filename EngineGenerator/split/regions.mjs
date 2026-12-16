@@ -13,7 +13,7 @@ const longDestinations = [
     [accumulator(0)], [accumulator(1)], [accumulator(0), accumulator(1)], [accumulator(0), accumulator(1)],
 ];
 
-function lowerInstruction({ pc }, body) {
+export function lowerInstruction({ pc, operation, addressRegister, mode }, body) {
     const dirty = new Set();
     const eaWrites = new Set();
     const accesses = [];
@@ -91,11 +91,24 @@ function lowerInstruction({ pc }, body) {
     if (/state->(?!registers\[\d+\]|accumulators\[\d+\]|sr\b|memory\[\d+\]\.(?:words|count)\b)/.test(body)) return;
     body = body.replace(/state->(?=registers|accumulators|sr\b)/g, 'snow_regs.');
 
-    return { body, accesses, dirty, eaWrites };
+    // In an AGU-only update the destination is the hardware next Rn. This
+    // write is bounded by the same address proof as the memory operands.
+    const field = register(16 + addressRegister);
+    const ea = (mode << 3) | addressRegister;
+    const addressUpdate = operation === 'agu-update' && dirty.has(field) &&
+        body.includes(`SnowEaAddress(&snow_regs, ${ea}, &upd_${pc})`) ? ea : undefined;
+    if (addressUpdate !== undefined) {
+        dirty.delete(field);
+        eaWrites.add(field);
+    }
+    return { body, accesses, dirty, eaWrites, addressUpdate };
 }
 
-function emitPreflight(accesses, bail) {
-    return accesses.map(({ id, ea, absolute, spaces }) => {
+export function emitPreflight(accesses, bail, plannedAccess) {
+    return accesses.map(access => {
+        const planned = plannedAccess?.(access, bail);
+        if (planned) return planned;
+        const { id, ea, absolute, spaces } = access;
         const address = ea === undefined
             ? `    if (snow_regs.sr & (COMPATIBILITY | 0x20000u)) { ${bail} }\n` +
               `    const uint32_t ${id}_addr = ${absolute & 0xffffff}u;\n`
@@ -104,24 +117,28 @@ function emitPreflight(accesses, bail) {
         const cells = spaces.map((space, index) =>
             `    uint32_t *${id}_cell${index} = find_data_cell(state, ${space}u, ${id}_addr);\n`).join('');
         const missing = spaces.map((_, index) => `!${id}_cell${index}`).join(' || ');
-        // Single-word data moves can have peripheral callbacks. Long moves only
-        // use the memory map and cannot touch MMIO.
-        const mmio = spaces.length === 1 ? `    if (${id}_addr >= 0xffff80u) { ${bail} }\n` : '';
-        return `${address}${mmio}${cells}    if (${missing}) { ${bail} }\n`;
+        // The X/Y map excludes MMIO, so both unmapped and callback accesses
+        // can retry at the original instruction without touching DSP state.
+        return `${address}${cells}    if (${missing}) { ${bail} }\n`;
     }).join('');
 }
 
-export function lowerRegion(span, bodies) {
-    const instructions = span.map((op, index) => lowerInstruction(op, bodies[index]));
-    if (instructions.some(op => !op)) return;
+export function regionState(instructions) {
     const fields = [...new Set(instructions.flatMap(op => [...op.dirty, ...op.eaWrites]))];
-    if (!fields.length) return;
     const init = '    SnowAotState snow_regs = { .sr = state->sr,\n' +
         ['registers', 'accumulators', 'modifiers'].map((field, index) =>
             `        .${field} = {${Array.from({ length: [32, 2, 8][index] }, (_, reg) =>
                 `state->${field}[${reg}]`).join(', ')}},\n`).join('') + '    };\n';
     const commit = fields.map(field => `state->${field} = snow_regs.${field}; `).join('');
-    return { init, commit, instructions, emitPreflight: (op, bail) => emitPreflight(op.accesses, bail) };
+    return { init, commit };
+}
+
+export function lowerRegion(span, bodies) {
+    const instructions = span.map((op, index) => lowerInstruction(op, bodies[index]));
+    if (instructions.some(op => !op)) return;
+    const state = regionState(instructions);
+    if (!state.commit) return;
+    return { ...state, instructions, emitPreflight: (op, bail) => emitPreflight(op.accesses, bail) };
 }
 
 const steps = [[0, -1], [0, 1], [-1, 0], [1, 0], [0, 0], [0, 1], undefined, [-1, 0]];
@@ -130,6 +147,9 @@ const offset = ([constant, index], rn) => `(${constant} + (int64_t)${index} * sn
 export function planLoopRam(region) {
     const slots = new Map();
     const lowered = new Map();
+    // This older straight-loop proof only accounts for AGUs attached to a
+    // memory operand. The CFG proof also models explicit AGU updates.
+    if (region.instructions.some(op => op.addressUpdate !== undefined)) return;
     const dirty = new Set(region.instructions.flatMap(op => [...op.dirty]));
     const eaWrites = new Set(region.instructions.flatMap(op => [...op.eaWrites]));
     for (const { accesses } of region.instructions) {

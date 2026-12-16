@@ -11,6 +11,26 @@ void SnowChargeRep(SnowAotState *state, uint32_t count) {
     state->rep_cycles_left = count - consumed;
 }
 
+void SnowRepeatDiv(SnowAotState *state, unsigned acc, unsigned src, uint32_t count) {
+    if (!count) return;
+    // Align bit 55 with the host sign bit. A host-word wrap then implements
+    // the DSP accumulator wrap, and only the final carry and CCR need stores.
+    uint64_t value = state->accumulators[acc] << 8;
+    const uint64_t divisor = (uint64_t)(int64_t)((int32_t)(state->registers[src] << 8) >> 8) << 32;
+    uint64_t carry = (state->sr & 1u) << 8;
+    unsigned overflow = 0, limit = 0;
+    for (uint32_t step = 0; step < count; ++step) {
+        const uint64_t shifted = (value << 1) | carry;
+        const uint64_t adjustment = (value ^ divisor) >> 63 ? divisor : 0u - divisor;
+        value = shifted + adjustment;
+        carry = (~value >> 63) << 8;
+        overflow = (unsigned)((shifted ^ value) >> 63);
+        limit |= overflow;
+    }
+    state->accumulators[acc] = value >> 8;
+    state->sr = (state->sr & 0xfffffcu) | (uint32_t)(carry >> 8) | (overflow << 1) | (limit << 6);
+}
+
 uint32_t SnowBeginRun(SnowAotState *state, uint32_t budget) {
     state->instructions_left = budget;
     if (state->rep_cycles_left) SnowChargeRep(state, state->rep_cycles_left);

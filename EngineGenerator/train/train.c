@@ -16,6 +16,9 @@ enum
 };
 #ifdef SNOW_TRACK
 extern uint64_t snow_hits[1u << 20];
+extern uint64_t snow_edge_hits[];
+extern const uint32_t snow_edge_pcs[][2];
+extern const uint32_t snow_edge_count;
 
 static int dump_hits(void)
 {
@@ -26,6 +29,15 @@ static int dump_hits(void)
     for (unsigned pc = 0; pc < (1u << 20); ++pc)
     {
         if (snow_hits[pc] && fprintf(f, "%u %" PRIu64 "\n", pc, snow_hits[pc]) < 0)
+        {
+            fclose(f);
+            return VIRUS_ERR_STATE;
+        }
+    }
+    for (uint32_t edge = 0; edge < snow_edge_count; ++edge)
+    {
+        if (snow_edge_hits[edge] && fprintf(f, "edge %u %u %" PRIu64 "\n",
+            snow_edge_pcs[edge][0], snow_edge_pcs[edge][1], snow_edge_hits[edge]) < 0)
         {
             fclose(f);
             return VIRUS_ERR_STATE;

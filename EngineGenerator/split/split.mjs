@@ -1,6 +1,10 @@
 import { existsSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
 import { lowerRegion, planLoopRam, regionHelpers } from './regions.mjs';
+import { deferNzue, keepsDeferredNzue, nzue, pendingNzue, publishNzue } from './ccr.mjs';
+import { readGuestProfile } from './guest_profile.mjs';
+import { emitGraph, graphHelpers, planGraphs } from './graphs.mjs';
+import { graphRamHelpers } from './graph_ram.mjs';
 
 const [, , input, output, count, ...options] = process.argv;
 const useBlocks = options.includes('--blocks');
@@ -15,14 +19,26 @@ if (!Number.isSafeInteger(Number(count)) || Number(count) < 1 ||
     hotPages.some(page => !Number.isSafeInteger(page) || page < 0)) {
     throw Error('Usage: node split.mjs input/snow.c output units [hot pages...] [--track|--blocks [--locals] [--pc-profile=file]]');
 }
-const pcHits = profileOption ? new Map(readFileSync(profileOption.slice('--pc-profile='.length), 'utf8')
-    .trim().split(/\r?\n/).map(row => row.split(' ').map(Number))) : undefined;
+const profile = profileOption ? readGuestProfile(profileOption.slice('--pc-profile='.length)) : undefined;
+const pcHits = profile?.hits;
 const totalHits = pcHits ? [...pcHits.values()].reduce((sum, count) => sum + count, 0) : 0;
 const hotEnough = (pc, fraction) => !pcHits || (pcHits.get(pc) ?? 0) >= totalHits * fraction;
 const cfgFile = join(dirname(input), 'cfg.json');
-const leaders = useBlocks && existsSync(cfgFile)
-    ? new Set(JSON.parse(readFileSync(cfgFile, 'utf8')).blocks.map(block => block.entry))
-    : new Set();
+const cfg = (useBlocks || track) && existsSync(cfgFile) ? JSON.parse(readFileSync(cfgFile, 'utf8')) : undefined;
+const leaders = new Set(cfg?.blocks.map(block => block.entry));
+const instructions = new Map(cfg?.instructions.map(i => [i.pc, i]));
+const predecessors = new Map();
+const returnPcs = new Set();
+for (const i of instructions.values()) {
+    for (const variant of [i, ...(i.patches ?? [])]) {
+        for (const pc of variant.successors) {
+            if (!predecessors.has(pc)) predecessors.set(pc, []);
+            predecessors.get(pc).push(i.pc);
+        }
+        if (variant.operation === 'call' || variant.operation === 'conditional-call') returnPcs.add(variant.successors[1]);
+        if (variant.flow === 'indirect-call') returnPcs.add(variant.successors[0]);
+    }
+}
 const source = readFileSync(input, 'utf8').replaceAll('\r\n', '\n');
 const guard = source.indexOf('static const uint32_t SnowAotRunWriteMask');
 const run = source.indexOf('int SnowAotRun(');
@@ -31,7 +47,7 @@ const end = source.indexOf('suspend: return 0;', start);
 const tail = source.indexOf('uint32_t SnowAotRunInterruptTarget', end);
 if (!(guard > 0 && guard < run && run < start && start < end && end < tail)) throw Error('Unexpected SnowAotRun layout');
 const common = source.slice(0, guard) + 'enum { SNOW_CONTINUE = -100 };\n' +
-    (track ? 'extern uint64_t snow_hits[1u << 20];\n' : '');
+    (track ? 'extern uint64_t snow_hits[1u << 20];\nextern uint64_t snow_edge_hits[];\n' : '');
 const body = source.slice(start, end);
 const blocks = [...body.matchAll(/^pc(\d+): \{/gm)];
 const labels = new Set(blocks.map(m => Number(m[1])));
@@ -51,6 +67,8 @@ const blockLengths = {};
 const loopLengths = {};
 const tailTargets = new Set();
 const exactEntries = new Set();
+const edgeSites = [];
+const graphLayouts = [];
 let residentBlocks = 0;
 let residentLoops = 0;
 let ramLoops = 0;
@@ -59,7 +77,6 @@ let elidedCcrUpdates = 0;
 let deferredCcrLoops = 0;
 const instructionBody = /^pc\d+: \{\n    state->pc = \d+;\n    if \(state->instructions_left == 0\) goto suspend;\n    state->instructions_left--;\n([\s\S]*)\}\s*$/;
 const modeCheck = '    if ((state->sr & 0x126000u) != 0) goto unsupported;\n';
-const nzue = /^    \/\* snow-ccr-nzue-begin \*\/\n[\s\S]*?^    \/\* snow-ccr-nzue-end \*\/\n/gm;
 
 function optimizeCcr(span) {
     // These unconditional arithmetic emitters fully replace NZUE, don't read
@@ -80,19 +97,6 @@ function optimizeCcr(span) {
     });
     elidedCcrUpdates += removed;
     return { bodies, needsModeGuard: removed > 0 };
-}
-
-const pendingNzue = '    uint64_t snow_ccr_acc = 0;\n    int snow_ccr_pending = 0;\n';
-
-function deferNzue(body) {
-    return body.replace(nzue, flags => {
-        const [, acc] = flags.match(/\/\* snow-nzue-result (accout_\w+) \*\//);
-        return `    snow_ccr_acc = ${acc}; snow_ccr_pending = 1;\n`;
-    });
-}
-
-function publishNzue(region) {
-    return `if (snow_ccr_pending) snow_write_nzue(${region ? '&snow_regs' : 'state'}, snow_ccr_acc); `;
 }
 
 function emitBatch(span, bodies, restorePrefix, region, retryPrefix, ram) {
@@ -207,19 +211,6 @@ function collectLoopPaths(entries) {
     return paths;
 }
 
-function keepsDeferredNzue(body) {
-    const flags = body.match(nzue) ?? [];
-    if (flags.length > 1 || flags.some(block => !block.includes('snow-nzue-result')) ||
-        body.includes('SnowRotateAccumulator(')) return false;
-    // The resident helper allowlist only reads arithmetic mode or sets sticky
-    // L. Outside the NZUE producer, inspect every direct SR use as well.
-    const remainder = body.replace(nzue, '');
-    const rest = (flags.length ? remainder.replace(/state->sr = newsr_\w+(?: \| \w+)?;/g, '') : remainder)
-        .replace(/(?:\(state->sr\)|state->sr) & (0x[\da-f]+|\d+)u/g,
-            (read, mask) => (Number(mask) & 0x3c) === 0 ? '' : read);
-    return !rest.includes('state->sr');
-}
-
 function addLoopPaths(paths, isHot) {
     for (const { first, last, span } of paths) {
         const { entry } = span[0];
@@ -274,9 +265,22 @@ for (const [i, m] of blocks.entries()) {
     const pc = Number(m[1]);
     const page = pc >>> shift;
     if (!pages.has(page)) pages.set(page, []);
-    let code = body.slice(m.index, blocks[i+1]?.index);
+    const rawCode = body.slice(m.index, blocks[i+1]?.index);
+    let code = rawCode;
     if (track) {
         code = code.replaceAll('    state->instructions_left--;', `    state->instructions_left--;\n    ++snow_hits[${pc}u];`);
+        const instruction = instructions.get(pc);
+        const variantEdges = instruction && new Set([instruction, ...(instruction.patches ?? [])].flatMap(v => v.successors));
+        if (variantEdges?.size > 1 && !['return', 'rti', 'indirect', 'indirect-conditional'].includes(instruction.operation)) {
+            const ids = new Map();
+            code = code.replace(/goto pc(\d+);/g, (jump, dest) => {
+                if (!ids.has(dest)) {
+                    ids.set(dest, edgeSites.length);
+                    edgeSites.push([pc, Number(dest)]);
+                }
+                return `do { ++snow_edge_hits[${ids.get(dest)}u]; ${jump} } while (0);`;
+            });
+        }
     }
     code = code.replace(/goto pc(\d+);/g, (edge, dest) => {
         if (!labels.has(Number(dest))) throw Error('Missing PC ' + dest);
@@ -289,7 +293,7 @@ for (const [i, m] of blocks.entries()) {
         }
         return 'do { state->pc = ' + dest + 'u; return state->instructions_left ? SNOW_CONTINUE : SNOW_AOT_BUDGET; } while (0);';
     }).replaceAll('goto dispatch;', 'do { if ((state->pc >> ' + shift + ') == ' + page + 'u) goto dispatch; return SNOW_CONTINUE; } while (0);');
-    pages.get(page).push({pc, code});
+    pages.get(page).push({ pc, code, rawCode });
 }
 const fnStart = source.indexOf('static inline int SnowAotRunWriteBlocked', guard);
 if (fnStart <= guard || fnStart >= run) throw Error('Unexpected write guard');
@@ -387,17 +391,38 @@ const inline = (useBlocks ? '#define SNOW_FIXED_ABI_MEMORY 1\n' : '') +
 const units = Array.from({ length: Number(count) }, () => common + inline + blocked);
 const tailDeclarations = [...tailTargets].map(page => `int snow_page_${page}(SnowAotState *state);\n`).join('');
 const hotUnits = new Map(hotPages.map(page => [page, common + tailDeclarations + inline + blocked +
-    (useBlocks ? linearMemory + loopCcr + regionHelpers : '')]));
+    (useBlocks ? linearMemory + loopCcr + regionHelpers + graphHelpers + graphRamHelpers : '')]));
 let dispatch = common + (useBlocks ? '' : source.slice(guard, fnStart).replace(/^static /, ''));
-if (track) dispatch += 'uint64_t snow_hits[1u << 20];\n';
+if (track) {
+    const sites = edgeSites.length ? edgeSites.map(([pc, dest]) => `{${pc}u, ${dest}u}`).join(', ') : '{0u, 0u}';
+    dispatch += `uint64_t snow_hits[1u << 20];\nuint64_t snow_edge_hits[${Math.max(1, edgeSites.length)}];\n` +
+        `const uint32_t snow_edge_pcs[][2] = {${sites}};\nconst uint32_t snow_edge_count = ${edgeSites.length}u;\n`;
+}
 let table = 'static int (*const pages[])(SnowAotState *) = {\n';
 for (const [page, entries] of pages) {
+    let graphCode = '';
+    let graphSelector = '';
     if (useBlocks) {
         const loops = collectLoopPaths(entries);
         const isHot = hotUnits.has(page);
         addBlockPaths(entries, isHot);
         addLoopPaths(isHot ? loops : loops.filter(({ span }) =>
             span.every(({ body }) => !body.replace(/\/\*[^]*?\*\//g, '').trim())), isHot);
+        if (isHot && !localState) {
+            const entryMap = new Map(entries.map(entry => [entry.pc, entry]));
+            for (const graph of planGraphs(entries, instructions, predecessors, returnPcs, page, profile, hotEnough)) {
+                const { code, enter, budgets, ramSlots } = emitGraph(graph, exactEntries, profile?.edges);
+                for (const pc of graph.entrances) {
+                    const entry = entryMap.get(pc);
+                    entry.code = entry.code.replace(/^(pc\d+: \{\n)/, '$1' + enter(pc));
+                }
+                if (graph.entrances.length > 1) graphSelector = '    uint32_t snow_graph_entry;\n';
+                graphCode += code;
+                graphLayouts.push({ entry: graph.first, loopEnd: graph.loop?.last,
+                    instructions: graph.nodes.size, blocks: graph.groups.length, entries: graph.entrances,
+                    entryBudget: budgets?.get(graph.first), ramSlots });
+            }
+        }
         for (const entry of entries) {
             if (!exactEntries.has(entry.pc)) continue;
             const exact = `    state->pc = ${entry.pc};\n`;
@@ -413,10 +438,10 @@ for (const [page, entries] of pages) {
     // The ABI allocates the state and each backing memory separately.
     // The external P/X/Y aliases remain aliases of one another.
     const stateParam = useBlocks ? 'SnowAotState *restrict state' : 'SnowAotState *state';
-    let body = 'dispatch:\n    switch (state->pc) {\n'
+    let body = graphSelector + 'dispatch:\n    switch (state->pc) {\n'
         + entries.map(({pc}) => '    case ' + pc + ': goto pc' + pc + ';\n').join('')
         + '    default: return SNOW_AOT_UNMAPPED;\n    }\n'
-        + entries.map(e => e.code).join('') + source.slice(end, tail);
+        + entries.map(e => e.code).join('') + graphCode + source.slice(end, tail);
     if (localState) {
         // Fixed-ABI memory/MMIO helpers leave PC and budget alone. REP also
         // uses the remaining budget to update rep_cycles_left.
@@ -448,4 +473,4 @@ const files = ['dispatch.c', 'snow_firmware.c', ...[...hotUnits.keys()].map(page
 writeFileSync(join(output, 'sources.cmake'), 'set(snow_sources\n    ' + files.join('\n    ') + '\n)\n');
 writeFileSync(join(output, 'layout.json'),
     JSON.stringify({ hotPages, blockLengths, localState, loopLengths, elidedCcrUpdates, deferredCcrLoops,
-        residentBlocks, residentLoops, ramLoops, deferredCcrBlocks }, null, 2) + '\n');
+        residentBlocks, residentLoops, ramLoops, deferredCcrBlocks, graphs: graphLayouts }, null, 2) + '\n');

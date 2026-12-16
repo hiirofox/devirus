@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { readGuestProfile } from './split/guest_profile.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const work = join(root, 'work');
@@ -61,9 +62,7 @@ function profileLayout() {
     const hits = join(work, 'pc-hits.txt');
     render('tracked', false, { ...process.env, SNOW_HITS: hits });
     const pages = new Map();
-    for (const row of readFileSync(hits, 'utf8').trim().split(/\r?\n/)) {
-        const [pc, count] = row.split(' ').map(Number);
-        if (!Number.isSafeInteger(pc) || !Number.isSafeInteger(count) || count < 1) throw Error('Invalid DSP profile');
+    for (const [pc, count] of readGuestProfile(hits).hits) {
         const page = pc >>> 9;
         pages.set(page, (pages.get(page) ?? 0) + count);
     }
