@@ -189,6 +189,35 @@ function segmentPrefixes({ groups, entrances, loop }) {
     return prefixes;
 }
 
+// Arithmetic mode, scaling and rounding bits are fixed in the common banked
+// version. Recognize the generated CCR-only assignments before making that
+// assumption. The resident move helpers can only change CCR.L, and the AGU
+// helpers leave SR alone.
+const fixedModeMask = 0x326c00;
+
+function preservesMode({ body }) {
+    const saved = new Set();
+    const flags = new Set();
+    const writes = /\b(newsr_\w+|snow_regs\.sr|sr_\w+)\s*((?:<<|>>|[|&^+\-*/%])?=(?!=)|\+\+|--)\s*([^;]*);/g;
+    for (const [, value, operator, rhs] of body.matchAll(writes)) {
+        if (value.startsWith('sr_') && operator === '=' && rhs === 'snow_regs.sr') {
+            saved.add(value);
+            continue;
+        }
+        if (value === 'snow_regs.sr') {
+            if (operator === '=' && (flags.has(rhs) || saved.has(rhs))) continue;
+            return false;
+        }
+        if (!value.startsWith('newsr_')) return false;
+        const initial = rhs.match(/^\(?snow_regs\.sr\)? & (0x[\da-f]+)u$/);
+        if (operator === '=' && initial && (Number(initial[1]) & fixedModeMask) === fixedModeMask) {
+            flags.add(value);
+        } else if (operator !== '|=' || !flags.has(value) || !/^(\d+|0x[\da-f]+)u$/.test(rhs) ||
+            (Number(rhs.slice(0, -1)) & fixedModeMask)) return false;
+    }
+    return true;
+}
+
 export function planGraphs(entries, instructions, predecessors, returnPcs, page, profile, hotEnough) {
     const candidates = new Map();
     const allEntries = new Set(entries.map(({ pc }) => pc));
@@ -249,7 +278,23 @@ export function planGraphs(entries, instructions, predecessors, returnPcs, page,
     return options.map(option => ({ ...option, allEntries, groups: segments(option.nodes, option.entrances, option.loop) }));
 }
 
-export function emitGraph(graph, exactEntries, edgeHits) {
+function hotOpcodes({ nodes, loop, first }, profile) {
+    if (!loop || !profile) return new Map();
+    const candidates = [];
+    const floor = (profile.hits.get(first) ?? 0) / 16;
+    for (const node of nodes.values()) {
+        if (!node.patched || node.pc >= 0x20000) continue;
+        const counts = profile.opcodes.get(node.pc);
+        if (!counts?.size) continue;
+        const [word, count] = [...counts].reduce((a, b) => a[1] >= b[1] ? a : b);
+        if (node.variants.get(word) && count >= floor && count >= (profile.hits.get(node.pc) ?? 0) * 0.95) {
+            candidates.push({ pc: node.pc, word, count });
+        }
+    }
+    return new Map(candidates.sort((a, b) => b.count - a.count).slice(0, 3).map(({ pc, word }) => [pc, word]));
+}
+
+export function emitGraph(graph, exactEntries, profile) {
     const { first, loop, groups, entrances, nodes, allEntries } = graph;
     const label = (pc, banked) => `snow_graph_${first}_${pc}${banked ? '_ram' : ''}`;
     const sideExit = `snow_graph_${first}_exit`;
@@ -260,7 +305,18 @@ export function emitGraph(graph, exactEntries, edgeHits) {
         [...node.variants.values()].flatMap(variant => variant?.op ? [variant.op] : []));
     const { init, commit } = regionState(ops);
     const shortestTrip = budgets && loop ? shortestBackedge(graph) : 0;
-    const ram = budgets && loop && Number.isFinite(shortestTrip) ? planGraphRam(ops, loop, shortestTrip) : undefined;
+    const opcodes = hotOpcodes(graph, profile);
+    const specialized = opcodes.size ? new Map([...nodes].map(([pc, node]) => {
+        const word = opcodes.get(pc);
+        return [pc, word === undefined ? node : { ...node, variants: new Map([[word, node.variants.get(word)]]) }];
+    })) : nodes;
+    const bankedOps = opcodes.size ? [...specialized.values()].flatMap(node =>
+        [...node.variants.values()].flatMap(variant => variant?.op ? [variant.op] : [])) : ops;
+    const ram = budgets && loop && Number.isFinite(shortestTrip) ?
+        planGraphRam(bankedOps, { ...graph, nodes: specialized }, shortestTrip) : undefined;
+    if (!ram) opcodes.clear();
+    const fixedMode = ram && bankedOps.every(preservesMode);
+    const mode = `((snow_regs.sr & 0x${fixedModeMask.toString(16)}u) == 0)`;
     const publish = () => `${publishNzue(true)}${commit}` +
         (loop ? 'state->lc = snow_lc; ' : '') +
         'state->instructions_left = snow_left; ';
@@ -281,8 +337,8 @@ export function emitGraph(graph, exactEntries, edgeHits) {
         if (!variant || (variant.boundary !== undefined && variant.boundary !== loop?.last)) return exact(pc, cost);
         if (variant.condition !== undefined) {
             let condition = test(variant.condition);
-            const taken = edgeHits?.get(`${pc}:${variant.taken}`) ?? 0;
-            const next = edgeHits?.get(`${pc}:${variant.next}`) ?? 0;
+            const taken = profile?.edges.get(`${pc}:${variant.taken}`) ?? 0;
+            const next = profile?.edges.get(`${pc}:${variant.next}`) ?? 0;
             if (taken > 9 * next) condition = `__builtin_expect(${condition}, 1)`;
             if (next > 9 * taken && !variant.call) condition = `__builtin_expect(${condition}, 0)`;
             return `if (${condition}) { ${variant.call ? exact(pc, cost) : edge(variant.taken, banked, cost + 1)} }\n` +
@@ -291,8 +347,9 @@ export function emitGraph(graph, exactEntries, edgeHits) {
         const exit = status => `snow_exit_pc = ${pc}u; ${charge(cost + 1)}` +
             `snow_status = ${status}; goto ${sideExit};`;
         const code = (variant.op.accesses.length ?
-            emitPreflight(variant.op.accesses, exact(pc, cost), banked ? ram.preflight : undefined) : '') +
-            (variant.materialize ? materialize : '') + (banked ? ram.update(variant.op) : variant.op.body)
+            emitPreflight(variant.op.accesses, exact(pc, cost), banked ?
+                (access, bail) => ram.preflight(access, bail, fixedMode) : undefined) : '') +
+            (variant.materialize ? materialize : '') + (banked ? ram.update(variant.op, fixedMode) : variant.op.body)
                 .replace(/\bgoto (unsupported|unmapped);/g, (_, status) => `do { ${exit(status === 'unsupported' ?
                     'SNOW_AOT_UNSUPPORTED' : 'SNOW_AOT_UNMAPPED')} } while (0);`)
                 .replace(/\breturn (\w+);/g, (_, status) => `do { ${exit(status)} } while (0);`);
@@ -324,7 +381,11 @@ export function emitGraph(graph, exactEntries, edgeHits) {
             for (const [index, node] of group.entries()) {
                 const cost = (prefixes?.get(head) ?? -group.length) + index;
                 output += '    {\n';
-                if (node.patched) {
+                if (banked && fixedMode) output += `    __builtin_assume(${mode});\n`;
+                const fixedOpcode = banked ? opcodes.get(node.pc) : undefined;
+                if (fixedOpcode !== undefined) {
+                    output += body(node.variants.get(fixedOpcode), node.pc, cost, true, banked);
+                } else if (node.patched) {
                     const opcode = node.pc < 0x20000 ? `snow_opcode_${node.pc}` : `SnowProgramWord(state, ${node.pc}u)`;
                     output += `    switch (${opcode}) {\n`;
                     for (const [word, variant] of node.variants) {
@@ -338,9 +399,21 @@ export function emitGraph(graph, exactEntries, edgeHits) {
         }
         return output;
     }
-    if (ram) code += ram.header + `    if (${ram.guard}) {\n${dispatch(true)}    }\n`;
+    if (ram) {
+        // A native region only writes X/Y. Internal P is a separate bank, so
+        // these words stay valid until an exact exit or the next invocation.
+        const words = [...opcodes].map(([pc, word]) => {
+            const equal = `snow_opcode_${pc} == ${word}u`;
+            return nodes.get(pc).variants.keys().next().value === word ?
+                `(${equal} || snow_opcode_${pc} == UINT32_MAX)` : equal;
+        });
+        const guard = [...(fixedMode ? [mode] : []), ...words].join(' && ');
+        // Delay the range arithmetic until the cheap version guards pass.
+        // Keeping these locals in the native arm also shortens their live ranges.
+        code += guard ? `    if (${guard}) {\n` : '    {\n';
+        code += ram.header + `    if (${ram.guard}) {\n${dispatch(true)}${emitGroups(true)}    }\n    }\n`;
+    }
     code += dispatch(false) + emitGroups(false);
-    if (ram) code += emitGroups(true);
     code += `${sideExit}:;\n${publish()}state->pc = snow_exit_pc;\n` +
         '    if (snow_status >= 0) return snow_status;\n    switch (snow_exit_pc) {\n' +
         [...retries].map(pc => `    case ${pc}u: goto snow_exact_${pc};\n`).join('') +
@@ -351,7 +424,7 @@ export function emitGraph(graph, exactEntries, edgeHits) {
         return `    if (state->instructions_left >= ${Math.max(4, budgets?.get(pc) ?? 0)}u${frame}) { ` +
             (entrances.length > 1 ? `snow_graph_entry = ${pc}u; ` : '') + `goto snow_graph_${first}; }\n`;
     };
-    return { code, enter, budgets, ramSlots: ram?.slots ?? 0 };
+    return { code, enter, budgets, ramSlots: ram?.slots ?? 0, fixedMode: !!fixedMode, opcodes };
 }
 
 export const graphHelpers = `

@@ -19,6 +19,9 @@ extern uint64_t snow_hits[1u << 20];
 extern uint64_t snow_edge_hits[];
 extern const uint32_t snow_edge_pcs[][2];
 extern const uint32_t snow_edge_count;
+extern uint64_t snow_opcode_hits[];
+extern const uint32_t snow_opcode_pcs[][2];
+extern const uint32_t snow_opcode_count;
 
 static int dump_hits(void)
 {
@@ -38,6 +41,15 @@ static int dump_hits(void)
     {
         if (snow_edge_hits[edge] && fprintf(f, "edge %u %u %" PRIu64 "\n",
             snow_edge_pcs[edge][0], snow_edge_pcs[edge][1], snow_edge_hits[edge]) < 0)
+        {
+            fclose(f);
+            return VIRUS_ERR_STATE;
+        }
+    }
+    for (uint32_t opcode = 0; opcode < snow_opcode_count; ++opcode)
+    {
+        if (snow_opcode_hits[opcode] && fprintf(f, "opcode %u %u %" PRIu64 "\n",
+            snow_opcode_pcs[opcode][0], snow_opcode_pcs[opcode][1], snow_opcode_hits[opcode]) < 0)
         {
             fclose(f);
             return VIRUS_ERR_STATE;

@@ -47,7 +47,7 @@ const end = source.indexOf('suspend: return 0;', start);
 const tail = source.indexOf('uint32_t SnowAotRunInterruptTarget', end);
 if (!(guard > 0 && guard < run && run < start && start < end && end < tail)) throw Error('Unexpected SnowAotRun layout');
 const common = source.slice(0, guard) + 'enum { SNOW_CONTINUE = -100 };\n' +
-    (track ? 'extern uint64_t snow_hits[1u << 20];\nextern uint64_t snow_edge_hits[];\n' : '');
+    (track ? 'extern uint64_t snow_hits[1u << 20];\nextern uint64_t snow_edge_hits[], snow_opcode_hits[];\n' : '');
 const body = source.slice(start, end);
 const blocks = [...body.matchAll(/^pc(\d+): \{/gm)];
 const labels = new Set(blocks.map(m => Number(m[1])));
@@ -68,6 +68,7 @@ const loopLengths = {};
 const tailTargets = new Set();
 const exactEntries = new Set();
 const edgeSites = [];
+const opcodeSites = [];
 const graphLayouts = [];
 let residentBlocks = 0;
 let residentLoops = 0;
@@ -268,8 +269,15 @@ for (const [i, m] of blocks.entries()) {
     const rawCode = body.slice(m.index, blocks[i+1]?.index);
     let code = rawCode;
     if (track) {
-        code = code.replaceAll('    state->instructions_left--;', `    state->instructions_left--;\n    ++snow_hits[${pc}u];`);
         const instruction = instructions.get(pc);
+        if (pc < 0x20000 && instruction?.patches) {
+            code = code.replace(/^(pc\d+_(\d+): \{\n    state->pc = \d+;\n    if \(state->instructions_left == 0\) goto suspend;\n    state->instructions_left--;)/gm,
+                (_, entry, word) => {
+                    const id = opcodeSites.push([pc, Number(word)]) - 1;
+                    return `${entry}\n    ++snow_opcode_hits[${id}u];`;
+                });
+        }
+        code = code.replaceAll('    state->instructions_left--;', `    state->instructions_left--;\n    ++snow_hits[${pc}u];`);
         const variantEdges = instruction && new Set([instruction, ...(instruction.patches ?? [])].flatMap(v => v.successors));
         if (variantEdges?.size > 1 && !['return', 'rti', 'indirect', 'indirect-conditional'].includes(instruction.operation)) {
             const ids = new Map();
@@ -394,9 +402,12 @@ const hotUnits = new Map(hotPages.map(page => [page, common + tailDeclarations +
     (useBlocks ? linearMemory + loopCcr + regionHelpers + graphHelpers + graphRamHelpers : '')]));
 let dispatch = common + (useBlocks ? '' : source.slice(guard, fnStart).replace(/^static /, ''));
 if (track) {
-    const sites = edgeSites.length ? edgeSites.map(([pc, dest]) => `{${pc}u, ${dest}u}`).join(', ') : '{0u, 0u}';
-    dispatch += `uint64_t snow_hits[1u << 20];\nuint64_t snow_edge_hits[${Math.max(1, edgeSites.length)}];\n` +
-        `const uint32_t snow_edge_pcs[][2] = {${sites}};\nconst uint32_t snow_edge_count = ${edgeSites.length}u;\n`;
+    dispatch += 'uint64_t snow_hits[1u << 20];\n';
+    for (const [kind, records] of [['edge', edgeSites], ['opcode', opcodeSites]]) {
+        const sites = records.length ? records.map(([pc, value]) => `{${pc}u, ${value}u}`).join(', ') : '{0u, 0u}';
+        dispatch += `uint64_t snow_${kind}_hits[${Math.max(1, records.length)}];\n` +
+            `const uint32_t snow_${kind}_pcs[][2] = {${sites}};\nconst uint32_t snow_${kind}_count = ${records.length}u;\n`;
+    }
 }
 let table = 'static int (*const pages[])(SnowAotState *) = {\n';
 for (const [page, entries] of pages) {
@@ -411,7 +422,7 @@ for (const [page, entries] of pages) {
         if (isHot && !localState) {
             const entryMap = new Map(entries.map(entry => [entry.pc, entry]));
             for (const graph of planGraphs(entries, instructions, predecessors, returnPcs, page, profile, hotEnough)) {
-                const { code, enter, budgets, ramSlots } = emitGraph(graph, exactEntries, profile?.edges);
+                const { code, enter, budgets, ramSlots, fixedMode, opcodes } = emitGraph(graph, exactEntries, profile);
                 for (const pc of graph.entrances) {
                     const entry = entryMap.get(pc);
                     entry.code = entry.code.replace(/^(pc\d+: \{\n)/, '$1' + enter(pc));
@@ -420,7 +431,8 @@ for (const [page, entries] of pages) {
                 graphCode += code;
                 graphLayouts.push({ entry: graph.first, loopEnd: graph.loop?.last,
                     instructions: graph.nodes.size, blocks: graph.groups.length, entries: graph.entrances,
-                    entryBudget: budgets?.get(graph.first), ramSlots });
+                    entryBudget: budgets?.get(graph.first), ramSlots, ...(fixedMode ? { fixedMode } : {}),
+                    ...(opcodes.size ? { opcodes: Object.fromEntries(opcodes) } : {}) });
             }
         }
         for (const entry of entries) {
