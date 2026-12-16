@@ -1,5 +1,5 @@
 param([ValidateSet("prepare","reference","profile","release","pgo","validate","publish","all")][string]$Stage = "all",
-      [ValidateRange(1,64)][int]$Jobs = 2,
+      [ValidateRange(1,64)][int]$Jobs = 8,
       [ValidateRange(1,10800)][int]$Timeout = 1800,
       [string]$Clang)
 $ErrorActionPreference = 'Stop'

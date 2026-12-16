@@ -10,16 +10,23 @@
 #include "virus_abi.h"
 #include "virus_presets.h"
 
-enum { block_size = 441 };
+enum
+{
+    block_size = 441
+};
 #ifdef SNOW_TRACK
 extern uint64_t snow_hits[1u << 20];
 
-static int dump_hits(void) {
+static int dump_hits(void)
+{
     const char *path = getenv("SNOW_HITS");
     FILE *f = path ? fopen(path, "w") : NULL;
-    if (!f) return VIRUS_ERR_ARGUMENT;
-    for (unsigned pc = 0; pc < (1u << 20); ++pc) {
-        if (snow_hits[pc] && fprintf(f, "%u %" PRIu64 "\n", pc, snow_hits[pc]) < 0) {
+    if (!f)
+        return VIRUS_ERR_ARGUMENT;
+    for (unsigned pc = 0; pc < (1u << 20); ++pc)
+    {
+        if (snow_hits[pc] && fprintf(f, "%u %" PRIu64 "\n", pc, snow_hits[pc]) < 0)
+        {
             fclose(f);
             return VIRUS_ERR_STATE;
         }
@@ -28,7 +35,8 @@ static int dump_hits(void) {
 }
 #endif
 
-static double now(void) {
+static double now(void)
+{
 #ifdef _WIN32
     LARGE_INTEGER counter, frequency;
     QueryPerformanceCounter(&counter);
@@ -41,9 +49,11 @@ static double now(void) {
 #endif
 }
 
-int main(int argc, char **argv) {
+int main(int argc, char **argv)
+{
     if (argc < 2 || argc > 4 ||
-        (argc == 4 && strcmp(argv[3], "--quick") && strcmp(argv[3], "--default-preset"))) {
+        (argc == 4 && strcmp(argv[3], "--quick") && strcmp(argv[3], "--default-preset")))
+    {
         fprintf(stderr, "Usage: snow_train firmware [raw-float32-output or - [--quick|--default-preset]]\n");
         return 1;
     }
@@ -53,7 +63,8 @@ int main(int argc, char **argv) {
     const double start = now();
     VirusInstance *virus = VirusInit(&cfg);
     const double init = now() - start;
-    if (!virus) {
+    if (!virus)
+    {
         fprintf(stderr, "VirusInit failed\n");
         return 1;
     }
@@ -64,29 +75,39 @@ int main(int argc, char **argv) {
     double seconds = 0;
     int rc = capture && !pcm ? VIRUS_ERR_ARGUMENT : VIRUS_OK;
 
-    for (int preset = -1; preset < (default_only ? 0 : 3) && rc == VIRUS_OK; ++preset) {
-        if (preset >= 0) {
+    for (int preset = -1; preset < (default_only ? 0 : 7) && rc == VIRUS_OK; ++preset)
+    {
+        if (preset >= 0)
+        {
             const VirusPreset *p = &virus_presets[preset];
             rc = VirusLoadParams(virus, p->data, p->size);
         }
-        for (int voices = 1; voices <= 16 && rc == VIRUS_OK; voices *= 2) {
+        for (int voices = 1; voices <= 27 && rc == VIRUS_OK; voices *= 3)
+        {
             double scenario = 0;
             unsigned rendered = 0;
-            for (int on = 1; on >= 0 && rc == VIRUS_OK; --on) {
-                for (int i = 0; i < voices && rc == VIRUS_OK; ++i) {
-                    const uint8_t msg[] = {on ? 0x90 : 0x80, (uint8_t)(48 + i), on ? 100 : 0};
+            for (int on = 1; on >= 0 && rc == VIRUS_OK; --on)
+            {
+                for (int i = 0; i < voices && rc == VIRUS_OK; ++i)
+                {
+                    // const uint8_t msg[] = {on ? 0x90 : 0x80, (uint8_t)(48 + i), on ? 100 : 0};
+                    const uint8_t msg[] = {on ? 0x90 : 0x80, (uint8_t)(12 + i * 5), on ? 100 : 0};
                     rc = VirusProcessMidi(virus, msg, sizeof msg);
                 }
-                for (int i = 0; i < (quick ? (on ? 32 : 16) : (on ? 128 : 64)) && rc == VIRUS_OK; ++i) {
+                for (int i = 0; i < (quick ? (on ? 32 : 16) : (on ? 128 : 64)) && rc == VIRUS_OK; ++i)
+                {
                     unsigned count = i == 0 ? 1 : (i == 1 ? block_size - 1 : block_size);
                     const double before = now();
                     rc = VirusProcessBlock(virus, l, r, count);
                     scenario += now() - before;
-                    if (rc != VIRUS_OK) break;
+                    if (rc != VIRUS_OK)
+                        break;
                     rendered += count;
-                    for (unsigned j = 0; j < count; ++j) nonzero += l[j] != 0 || r[j] != 0;
+                    for (unsigned j = 0; j < count; ++j)
+                        nonzero += l[j] != 0 || r[j] != 0;
                     if (pcm && (fwrite(l, sizeof(float), count, pcm) != count ||
-                                fwrite(r, sizeof(float), count, pcm) != count)) rc = VIRUS_ERR_STATE;
+                                fwrite(r, sizeof(float), count, pcm) != count))
+                        rc = VIRUS_ERR_STATE;
                 }
             }
             printf("preset=%d voices=%d frames=%u seconds=%.6f\n", preset, voices, rendered, scenario);
@@ -94,11 +115,14 @@ int main(int argc, char **argv) {
             frames += rendered;
         }
     }
-    if (pcm && fclose(pcm) != 0) rc = VIRUS_ERR_STATE;
+    if (pcm && fclose(pcm) != 0)
+        rc = VIRUS_ERR_STATE;
 #ifdef SNOW_TRACK
-    if (rc == VIRUS_OK) rc = dump_hits();
+    if (rc == VIRUS_OK)
+        rc = dump_hits();
 #endif
-    if (rc != VIRUS_OK || !nonzero) {
+    if (rc != VIRUS_OK || !nonzero)
+    {
         VirusDiagnostics diag = {0};
         VirusGetDiagnostics(virus, &diag);
         fprintf(stderr, "render failed rc=%d pc=%06x address=%06x word=%06x nonzero=%" PRIu64 "\n",

@@ -1,7 +1,7 @@
 Windows PowerShell, from the project root. Requires Node, CMake, Ninja, Clang
 with llvm-profdata and the Visual Studio x64 C toolchain.
 
-    powershell -ExecutionPolicy Bypass -File EngineGenerator/depack_analyze.ps1 all 2 1800
+    powershell -ExecutionPolicy Bypass -File EngineGenerator/depack_analyze.ps1 all 16 10800
 
 Linux with Clang, Node, CMake and Ninja.
 

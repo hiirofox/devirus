@@ -19,7 +19,11 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang")
     if(CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
         set(clang_prefix "/clang:")
     endif()
-    target_compile_options(virus_abi PRIVATE "$<$<CONFIG:Release>:${clang_prefix}-O${SNOW_OPT_LEVEL};${clang_prefix}-ffast-math>")
+    
+target_compile_options(virus_abi PRIVATE
+   	 "$<$<CONFIG:Release>:${clang_prefix}-O${SNOW_OPT_LEVEL};${clang_prefix}-ffast-math;${clang_prefix}-march=native>"
+	)
+
     if(SNOW_INSTRUMENT AND SNOW_PROFILE)
         message(FATAL_ERROR "Select either instrumentation or profile use")
     elseif(SNOW_INSTRUMENT)

@@ -67,7 +67,9 @@ function profileLayout() {
         pages.set(page, (pages.get(page) ?? 0) + count);
     }
     const ranked = [...pages].sort((a, b) => b[1] - a[1]);
+
     const selected = ranked.slice(0, hotPages.length).map(([page]) => page);
+
     prepare('release', 'release', selected);
     writeFileSync(join(work, 'release', 'hotness.json'), JSON.stringify({ selected, pages: ranked }, null, 2) + '\n');
 }

@@ -106,7 +106,8 @@ const helpers = /^(int|void|uint32_t|uint64_t) (\*?)(Snow\w+)\(/gm;
 const aliases = [...new Set([...runtime.matchAll(helpers)].map(m => m[3]))].map(name => '#define ' + name + ' hot_' + name + '\n').join('');
 const inline = (useBlocks ? '#define SNOW_FIXED_ABI_MEMORY 1\n' : '') +
     aliases + runtime.replace(helpers, 'static inline __attribute__((always_inline)) $&') + '\n';
-const units = Array.from({length:Number(count)}, () => common + blocked);
+//const units = Array.from({length:Number(count)}, () => common + blocked);
+const units = Array.from({ length: Number(count) }, () => common + inline + blocked);//强制内联所有SnowMemoryEa
 const hotUnits = new Map(hotPages.map(page => [page, common + inline + blocked]));
 let dispatch = common + (useBlocks ? '' : source.slice(guard, fnStart).replace(/^static /, ''));
 if (track) dispatch += 'uint64_t snow_hits[1u << 20];\n';
