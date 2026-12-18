@@ -238,7 +238,7 @@ int main(void) {
     if (!MMAudio_Init(&audio, 44100, BLOCK_FRAMES)) {
         printf("MMAudio Init failed\n");
         VirusClose(v);
-        return 1;
+        return 2;
     }
 
     const int k3[] = { 'Z','S','X','D','C','V','G','B','H','N','J','M',VK_OEM_COMMA,'L',VK_OEM_PERIOD,VK_OEM_1,VK_OEM_2 };
@@ -265,6 +265,7 @@ int main(void) {
     if (!mmcss) printf("MMCSS unavailable (%lu)\n", GetLastError());
     rms_time = GetTickCount();
     int current = -1, previous = 0, settle = 0;
+    int render_failed = 0, audio_failed = 0;
 
     for (;;) {
         if (GetAsyncKeyState(VK_ESCAPE) & 0x8000) break;
@@ -285,6 +286,7 @@ int main(void) {
             VirusDiagnostics d = { 0 };
             VirusGetDiagnostics(v, &d);
             printf("\nProcessBlock error=%d pc=%06x addr=%06x space=%u\n", rc, d.pc, d.address, d.space);
+            render_failed = 1;
             break;
         }
         for (int i = 0; i < BLOCK_FRAMES; i++) {
@@ -299,15 +301,24 @@ int main(void) {
         }
         if (!MMAudio_PlayAudio(&audio, left, right, BLOCK_FRAMES)) {
             printf("\nAudio playback failed\n");
+            audio_failed = 1;
             break;
         }
         PrintRMS(audio.drains);
     }
 
-    ReleaseKeyboard(v, keys, nk);
-    for (int i = 0; audio.started && i < 32; i++) {
-        VirusProcessBlock(v, left, right, BLOCK_FRAMES);
-        MMAudio_PlayAudio(&audio, left, right, BLOCK_FRAMES);
+    if (!render_failed && !audio_failed) {
+        ReleaseKeyboard(v, keys, nk);
+        for (int i = 0; audio.started && i < 32; i++) {
+            if (VirusProcessBlock(v, left, right, BLOCK_FRAMES) != VIRUS_OK) {
+                render_failed = 1;
+                break;
+            }
+            if (!MMAudio_PlayAudio(&audio, left, right, BLOCK_FRAMES)) {
+                audio_failed = 1;
+                break;
+            }
+        }
     }
     if (mmcss) AvRevertMmThreadCharacteristics(mmcss);
     InterlockedExchange(&stopping, 1);
@@ -316,6 +327,8 @@ int main(void) {
     MMAudio_Close(&audio);
     VirusClose(v);
     printf("\nStopped.\n");
+#ifndef SNOW_DYNAMIC_DEBUG
     for (;;)Sleep(2000);
-    return 0;
+#endif
+    return audio_failed ? 2 : render_failed;
 }

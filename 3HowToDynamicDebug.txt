@@ -1,0 +1,6 @@
+
+进入dynamic_debug。
+cmake --fresh -S . -B build -G Ninja -DCMAKE_BUILD_TYPE=Release `
+     '-DCMAKE_C_COMPILER=D:/Program Files/LLVM/bin/clang-cl.exe'
+cmake --build build --parallel 8 
+执行build/里面那个目标exe就开启自动错误捕捉。

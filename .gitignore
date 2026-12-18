@@ -14,6 +14,8 @@ cmake_install.cmake
 compile_commands.json
 CTestTestfile.cmake
 Testing/
+err_report/
+err_report_analyze/
 build.ninja
 rules.ninja
 .ninja_deps

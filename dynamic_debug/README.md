@@ -1,0 +1,53 @@
+# dynamic_debug
+
+Windows 上的交互式 DSP 调试工具。复用 `mintest/test.c` 的键盘、换预设和音频播放代码，但直接编译现有生成的 C 和 runtime，不链接发布的 `virus_abi.lib`。插桩只作用于本次调试构建，不改生成目录或发布库，也不会修复或中止于发现的动态指令字不匹配。
+
+在仓库根目录的 VS x64 Developer PowerShell 中执行（需要 Node、Ninja 和 ClangCL，先生成 `engine/`）：
+
+```powershell
+$clang = 'D:/Program Files/LLVM/bin/clang-cl.exe'
+$build = 'dynamic_debug/build'
+$report = 'dynamic_debug/err_report'
+cmake -S dynamic_debug -B $build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_C_COMPILER=$clang"
+cmake --build $build --parallel 8
+ctest --test-dir $build --output-on-failure
+
+New-Item -ItemType Directory -Force $report | Out-Null
+$stamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+$events = "$report/$stamp.events.txt"
+& "$build/dynamic_debug.exe" --record $events 2> "$report/$stamp.session.log"
+```
+
+操作和 `mintest` 一致：上下键换预设，字母/数字弹奏，Esc 结束。发生渲染错误时停止，不再向故障状态提交后续操作。`<时间戳>.events.txt` 按原顺序保存预设索引、MIDI 字节、请求的渲染帧数和 ABI 返回码；对应的错误现场在 `<时间戳>.session.log`。使用同一套引擎、固件和预设表无声卡重放：
+
+```powershell
+$replayStamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
+& "$build/dynamic_debug.exe" --replay $events 2> "$report/$stamp.replay-$replayStamp.log"
+```
+
+回放退出码：`0` 正常结束，`1` 返回码分歧或会话失败，`2` 输入文件无效或不完整，`3` 复现了录制中的 DSP 渲染错误，`4` 录制因声卡错误结束（无声卡回放不复现该错误）。CTest 只回放随附的正常会话。共享问题时请保留事件文件和日志，并注明生成引擎/固件版本。双击 `build/dynamic_debug.exe`（或无参数运行）会自动开始录制，并在相对 exe 的 `../err_report/` 下创建同名配对的 `<时间戳>-<进程号>.events.txt` 和 `<时间戳>-<进程号>.session.log`。不受当前工作目录影响，也不需要手动重定向。若传 `--record` 指定文件，则日志仍由调用方用 `2>` 保存。
+
+日志按操作编号和已输出帧数关联事件：
+
+- `[p-word]`：探针入口的真实 P 字不在生成器已知版本中。相同 PC/字的后续命中会计入摘要，不刷屏。默认关注 `471,472,48c,492,4a0,4a1,507`；可用 `-DSNOW_WATCH_PCS=471,507,5fdc8` 覆盖。探针计数是入口观测，不是退休指令数；图内无单独标签的指令不保证被采到。它不会改用观测到的指令版本。
+- `[p-write]`：监视地址的最近一次、已成功改变 P 字的 `MOVEM`，记录 writer PC、目标、旧字、新字和 AOT 切片编号。只监控生成代码中的显式 `MOVEM`，不覆盖 DMA 或外部 X/Y 别名写；没有此记录不代表 P 未被改写。
+- `[boot]` / `[abi]` / `[dsp-stop]`：区分 `SnowBootRun` 错误和音频指令预算超限；输出 PC、实际 P 首字/后续字、SR/OMR、事件目标和原始 scratch 值。`ffffffff` 表示 P 字未映射；scratch 不一定来自本次失败。
+- `[agu]`、`[stack]`、`[bus]`：保存全部 R/N/M、硬件栈、循环和外围状态；`[slice]` 给出最近 64 次底层 `SnowAotRun` 调用的起止 PC、预算和未归并状态。它是执行切片记录，不是逐指令分支记录，不能单凭起止 PC 推断最后一条跳转指令。
+
+## 自动追溯失败前的内存写入
+
+在已加载 VS x64 工具链的 PowerShell 中，从项目根目录运行：
+
+```powershell
+node dynamic_debug/analyze.mjs
+```
+
+默认选择 `err_report/` 中事件文件最短的 DSP 故障录制，追踪外部 P/X/Y 共享物理字 `$53E9C`。也可显式指定录制文件、地址和怀疑值：
+
+```powershell
+node dynamic_debug/analyze.mjs dynamic_debug/err_report/20261218-221426-331-24148.events.txt --address=53e9c --bad=000005
+```
+
+脚本只对 `engine/` 的临时副本插桩，重新编译并无声卡重放一次。摘要、编译日志和重放日志带时间戳保存在 `dynamic_debug/err_report_analyze/`，临时引擎和构建在结束后删除。按物理指针捕获生成代码和 runtime 中启用的存储探针（包括 DMA 的逐字复制）；切片边界还会记录没有匹配到具体存储点的变化（`boundary-only`）。后者不指认 writer。`--bad` 默认取原故障 PC，分析数据错误时请按实际坏值传入。
+
+可用 `-DSNOW_ENGINE=<绝对路径>` 切换到另一个已生成并 split 的源目录（需 `cfg.json` 及 `hot_*/part_*`）。调试构建不回用 PGO 数据，也不用于性能比较。交互录制时会同步写事件文件，音频表现不应作为实时性能依据。
