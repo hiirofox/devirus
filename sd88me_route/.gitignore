@@ -1,0 +1,5 @@
+/.upstream/
+/dsp56300/
+/build/
+/native/
+__pycache__/

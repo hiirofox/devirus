@@ -5,6 +5,7 @@ import { deferNzue, keepsDeferredNzue, nzue, pendingNzue, publishNzue } from './
 import { readGuestProfile } from './guest_profile.mjs';
 import { emitGraph, graphHelpers, planGraphs } from './graphs.mjs';
 import { graphRamHelpers } from './graph_ram.mjs';
+import { nativeValueHelpers } from './native_values.mjs';
 
 const [, , input, output, count, ...options] = process.argv;
 const useBlocks = options.includes('--blocks');
@@ -315,14 +316,17 @@ const runtime = readFileSync(join(dirname(input), 'dsp_runtime.c'), 'utf8');
 const helpers = /^(int|void|uint32_t|uint64_t) (\*?)(Snow\w+)\(/gm;
 const aliases = [...new Set([...runtime.matchAll(helpers)].map(m => m[3]))].map(name => '#define ' + name + ' hot_' + name + '\n').join('');
 const loopCcr = `
-static inline void snow_write_nzue(SnowAotState *state, uint64_t acc) {
-    const uint32_t sr = state->sr;
+static inline uint32_t snow_nzue_value(uint32_t sr, uint64_t acc) {
     const int64_t signed_acc = (int64_t)(acc << 8) >> 8;
     const unsigned fraction = 47u + ((sr >> 10) & 1u) - ((sr >> 11) & 1u);
     const uint64_t pair = (acc >> (fraction - 1u)) & 3u;
-    state->sr = (sr & ~0x3cu) | (acc == 0 ? 4u : 0u) | (signed_acc < 0 ? 8u : 0u) |
+    return (sr & ~0x3cu) | (acc == 0 ? 4u : 0u) | (signed_acc < 0 ? 8u : 0u) |
         ((((pair + 1u) & 3u) < 2u) ? 16u : 0u) |
         ((uint64_t)((signed_acc >> fraction) + 1) > 1 ? 32u : 0u);
+}
+
+static inline void snow_write_nzue(SnowAotState *state, uint64_t acc) {
+    state->sr = snow_nzue_value(state->sr, acc);
 }
 `;
 const linearMemory = `
@@ -399,7 +403,7 @@ const inline = (useBlocks ? '#define SNOW_FIXED_ABI_MEMORY 1\n' : '') +
 const units = Array.from({ length: Number(count) }, () => common + inline + blocked);
 const tailDeclarations = [...tailTargets].map(page => `int snow_page_${page}(SnowAotState *state);\n`).join('');
 const hotUnits = new Map(hotPages.map(page => [page, common + tailDeclarations + inline + blocked +
-    (useBlocks ? linearMemory + loopCcr + regionHelpers + graphHelpers + graphRamHelpers : '')]));
+    (useBlocks ? linearMemory + loopCcr + regionHelpers + graphHelpers + graphRamHelpers + nativeValueHelpers : '')]));
 let dispatch = common + (useBlocks ? '' : source.slice(guard, fnStart).replace(/^static /, ''));
 if (track) {
     dispatch += 'uint64_t snow_hits[1u << 20];\n';
@@ -422,7 +426,7 @@ for (const [page, entries] of pages) {
         if (isHot && !localState) {
             const entryMap = new Map(entries.map(entry => [entry.pc, entry]));
             for (const graph of planGraphs(entries, instructions, predecessors, returnPcs, page, profile, hotEnough)) {
-                const { code, enter, budgets, ramSlots, fixedMode, opcodes } = emitGraph(graph, exactEntries, profile);
+                const { code, enter, budgets, ramSlots, fixedMode, opcodes, nativeValues } = emitGraph(graph, exactEntries, profile);
                 for (const pc of graph.entrances) {
                     const entry = entryMap.get(pc);
                     entry.code = entry.code.replace(/^(pc\d+: \{\n)/, '$1' + enter(pc));
@@ -432,7 +436,7 @@ for (const [page, entries] of pages) {
                 graphLayouts.push({ entry: graph.first, loopEnd: graph.loop?.last,
                     instructions: graph.nodes.size, blocks: graph.groups.length, entries: graph.entrances,
                     entryBudget: budgets?.get(graph.first), ramSlots, ...(fixedMode ? { fixedMode } : {}),
-                    ...(opcodes.size ? { opcodes: Object.fromEntries(opcodes) } : {}) });
+                    ...(opcodes.size ? { opcodes: Object.fromEntries(opcodes) } : {}), ...(nativeValues ? { nativeValues } : {}) });
             }
         }
         for (const entry of entries) {

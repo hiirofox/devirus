@@ -1,6 +1,7 @@
 import { deferNzue, keepsDeferredNzue, nzue, pendingNzue, publishNzue } from './ccr.mjs';
 import { emitPreflight, lowerInstruction, regionState } from './regions.mjs';
 import { planGraphRam } from './graph_ram.mjs';
+import { planNativeValues } from './native_values.mjs';
 
 const materialize = `${publishNzue(true)}snow_ccr_pending = 0; `;
 const test = condition => `snow_graph_condition(snow_regs.sr, snow_ccr_pending, snow_ccr_acc, ${condition}u)`;
@@ -294,13 +295,47 @@ function hotOpcodes({ nodes, loop, first }, profile) {
     return new Map(candidates.sort((a, b) => b.count - a.count).slice(0, 3).map(({ pc, word }) => [pc, word]));
 }
 
+// Track whether NZUE is already represented by a pending result at each
+// graph PC. A node can be reached after a fresh entry or a native backedge.
+// Uncertain joins retain the dynamic tag, including all observable exits.
+function pendingAt({ entrances, loop }, nodes) {
+    const incoming = new Map(entrances.map(pc => [pc, 1]));
+    const work = new Set(entrances);
+    while (work.size) {
+        const [pc] = work;
+        work.delete(pc);
+        for (const variant of nodes.get(pc).variants.values()) {
+            if (!variant || (variant.boundary !== undefined && variant.boundary !== loop?.last)) continue;
+            let flags = variant.materialize ? 1 : incoming.get(pc);
+            const update = variant.op?.body.indexOf('snow_ccr_pending = 1;') ?? -1;
+            if (update >= 0) {
+                const prefix = variant.op.body.slice(0, update);
+                const depth = (prefix.match(/\{/g)?.length ?? 0) - (prefix.match(/\}/g)?.length ?? 0);
+                flags = depth === 0 ? 2 : flags | 2;
+            }
+            for (const next of variant.boundary !== undefined ? [loop.first] : [variant.next, variant.taken]) {
+                if (!nodes.has(next)) continue;
+                const previous = incoming.get(next) ?? 0;
+                const state = previous | flags;
+                if (previous !== state) {
+                    incoming.set(next, state);
+                    work.add(next);
+                }
+            }
+        }
+    }
+    return incoming;
+}
+
 export function emitGraph(graph, exactEntries, profile) {
     const { first, loop, groups, entrances, nodes, allEntries } = graph;
     const label = (pc, banked) => `snow_graph_${first}_${pc}${banked ? '_ram' : ''}`;
     const sideExit = `snow_graph_${first}_exit`;
+    const nativeExit = `snow_graph_${first}_native_exit`;
     const budgets = budgetBounds(graph);
     const prefixes = budgets ? segmentPrefixes(graph) : undefined;
     const retries = new Set();
+    const nativeRetries = new Set();
     const ops = [...nodes.values()].flatMap(node =>
         [...node.variants.values()].flatMap(variant => variant?.op ? [variant.op] : []));
     const { init, commit } = regionState(ops);
@@ -316,48 +351,76 @@ export function emitGraph(graph, exactEntries, profile) {
         planGraphRam(bankedOps, { ...graph, nodes: specialized }, shortestTrip) : undefined;
     if (!ram) opcodes.clear();
     const fixedMode = ram && bankedOps.every(preservesMode);
+    const native = fixedMode ? planNativeValues(bankedOps, ram, (op, bail) =>
+        emitPreflight(op.accesses, bail, (access, failure) => ram.preflight(access, failure, true))) : undefined;
+    const flagsAt = native ? pendingAt(graph, specialized) : undefined;
     const mode = `((snow_regs.sr & 0x${fixedModeMask.toString(16)}u) == 0)`;
-    const publish = () => `${publishNzue(true)}${commit}` +
+    const nativeNzue = 'snow_native_sr = snow_nzue_value(snow_native_sr, snow_ccr_acc); ';
+    const publish = banked => (banked && native ? `if (snow_ccr_pending) ${nativeNzue}${native.commit}` :
+        `${publishNzue(true)}${commit}`) +
         (loop ? 'state->lc = snow_lc; ' : '') +
         'state->instructions_left = snow_left; ';
     // Straight-through edges share a compile-time instruction prefix. Only
     // a join, loop backedge or observable exit settles the accumulated cost.
     const charge = cost => cost === 0 ? '' : `snow_left ${cost < 0 ? '+=' : '-='} ${Math.abs(cost)}u; `;
-    const exact = (pc, cost = 0) => {
+    const exact = (pc, cost = 0, banked = false) => {
         exactEntries.add(pc);
-        retries.add(pc);
-        return `snow_exit_pc = ${pc}u; ${charge(cost)}snow_status = -1; goto ${sideExit};`;
+        const fromNative = banked && native;
+        (fromNative ? nativeRetries : retries).add(pc);
+        return `snow_exit_pc = ${pc}u; ${charge(cost)}snow_status = -1; goto ${fromNative ? nativeExit : sideExit};`;
     };
     const leave = pc => allEntries.has(pc) ? `goto pc${pc};` :
         `state->pc = ${pc}u; return snow_left ? SNOW_CONTINUE : SNOW_AOT_BUDGET;`;
     const edge = (pc, banked, finished) => nodes.has(pc) ?
         `${prefixes?.get(pc) === finished ? '' : charge(finished)}goto ${label(pc, banked)};` :
-        `${charge(finished)}${publish()}${leave(pc)}`;
+        `${charge(finished)}${publish(banked)}${leave(pc)}`;
     const body = (variant, pc, cost, terminal, banked) => {
-        if (!variant || (variant.boundary !== undefined && variant.boundary !== loop?.last)) return exact(pc, cost);
+        const fromNative = banked && native;
+        if (!variant || (variant.boundary !== undefined && variant.boundary !== loop?.last)) return exact(pc, cost, banked);
+        const pending = fromNative ? flagsAt.get(pc) : undefined;
+        const known = pending === 1 ? '0' : pending === 2 ? '1' : undefined;
         if (variant.condition !== undefined) {
             let condition = test(variant.condition);
+            if (fromNative) {
+                condition = native.rewrite(condition);
+                if (known !== undefined) condition = condition.replace('snow_ccr_pending,', `${known},`);
+            }
             const taken = profile?.edges.get(`${pc}:${variant.taken}`) ?? 0;
             const next = profile?.edges.get(`${pc}:${variant.next}`) ?? 0;
             if (taken > 9 * next) condition = `__builtin_expect(${condition}, 1)`;
             if (next > 9 * taken && !variant.call) condition = `__builtin_expect(${condition}, 0)`;
-            return `if (${condition}) { ${variant.call ? exact(pc, cost) : edge(variant.taken, banked, cost + 1)} }\n` +
+            return `if (${condition}) { ${variant.call ? exact(pc, cost, banked) : edge(variant.taken, banked, cost + 1)} }\n` +
                 edge(variant.next, banked, cost + 1);
         }
         const exit = status => `snow_exit_pc = ${pc}u; ${charge(cost + 1)}` +
-            `snow_status = ${status}; goto ${sideExit};`;
-        const code = (variant.op.accesses.length ?
-            emitPreflight(variant.op.accesses, exact(pc, cost), banked ?
-                (access, bail) => ram.preflight(access, bail, fixedMode) : undefined) : '') +
-            (variant.materialize ? materialize : '') + (banked ? ram.update(variant.op, fixedMode) : variant.op.body)
+            `snow_status = ${status}; goto ${fromNative ? nativeExit : sideExit};`;
+        const values = fromNative && native.values(variant.op);
+        let preflight = '';
+        if (variant.op.accesses.length) {
+            const bail = exact(pc, cost, banked);
+            preflight = values ? native.rewrite(values.prep.replaceAll('SNOW_NATIVE_EXACT;', bail)) :
+                emitPreflight(variant.op.accesses, bail, banked ?
+                    (access, failure) => ram.preflight(access, failure, fixedMode) : undefined);
+        }
+        let statusFlags = variant.materialize ? materialize : '';
+        if (variant.materialize && fromNative) {
+            statusFlags = (known === '0' ? '' : (known === '1' ? '' : 'if (snow_ccr_pending) ') + nativeNzue) +
+                'snow_ccr_pending = 0; ';
+        }
+        let payload = values ? native.rewrite(values.text) : banked ? ram.update(variant.op, fixedMode) : variant.op.body;
+        if (values && (known !== undefined || variant.materialize)) {
+            payload = payload.replace(/snow_graph_condition\(snow_native_sr, snow_ccr_pending,/g,
+                `snow_graph_condition(snow_native_sr, ${variant.materialize ? '0' : known},`);
+        }
+        const code = preflight + statusFlags + payload
                 .replace(/\bgoto (unsupported|unmapped);/g, (_, status) => `do { ${exit(status === 'unsupported' ?
                     'SNOW_AOT_UNSUPPORTED' : 'SNOW_AOT_UNMAPPED')} } while (0);`)
                 .replace(/\breturn (\w+);/g, (_, status) => `do { ${exit(status)} } while (0);`);
         if (variant.boundary !== undefined) return code + charge(cost + 1) +
             '    if (snow_lc > 1u) { --snow_lc; ' + (budgets ?
-                `if (snow_left < ${budgets.get(loop.first)}u) { ${publish()}${leave(loop.first)} } ` : '') +
+                `if (snow_left < ${budgets.get(loop.first)}u) { ${publish(banked)}${leave(loop.first)} } ` : '') +
             `goto ${label(loop.first, banked)}; }\n` +
-            `${publish()}SnowDoBoundary(state, ${loop.last}u); ${leave(loop.last + 1)}`;
+            `${publish(banked)}SnowDoBoundary(state, ${loop.last}u); ${leave(loop.last + 1)}`;
         return code + (terminal ? edge(variant.next, banked, cost + 1) : '');
     };
 
@@ -376,12 +439,12 @@ export function emitGraph(graph, exactEntries, profile) {
         for (const group of groups) {
             const head = group[0].pc;
             output += `${label(head, banked)}:;\n`;
-            if (!budgets) output += `    if (snow_left < ${group.length}u) { ${exact(head)} }\n` +
+            if (!budgets) output += `    if (snow_left < ${group.length}u) { ${exact(head, 0, banked)} }\n` +
                 `    ${charge(group.length)}\n`;
             for (const [index, node] of group.entries()) {
                 const cost = (prefixes?.get(head) ?? -group.length) + index;
                 output += '    {\n';
-                if (banked && fixedMode) output += `    __builtin_assume(${mode});\n`;
+                if (banked && fixedMode) output += `    __builtin_assume(${native ? native.rewrite(mode) : mode});\n`;
                 const fixedOpcode = banked ? opcodes.get(node.pc) : undefined;
                 if (fixedOpcode !== undefined) {
                     output += body(node.variants.get(fixedOpcode), node.pc, cost, true, banked);
@@ -392,12 +455,19 @@ export function emitGraph(graph, exactEntries, profile) {
                         if (word === node.variants.keys().next().value) output += '    case UINT32_MAX:\n';
                         output += `    case ${word}u: {\n${body(variant, node.pc, cost, true, banked)}\n    }\n`;
                     }
-                    output += `    default: { ${exact(node.pc, cost)} }\n    }\n`;
+                    output += `    default: { ${exact(node.pc, cost, banked)} }\n    }\n`;
                 } else output += body(node.variants.get(undefined), node.pc, cost, index === group.length - 1, banked);
                 output += '\n    }\n';
             }
         }
         return output;
+    }
+    function emitExit(banked) {
+        const fromNative = banked && native;
+        return `${fromNative ? nativeExit : sideExit}:;\n${publish(banked)}state->pc = snow_exit_pc;\n` +
+            '    if (snow_status >= 0) return snow_status;\n    switch (snow_exit_pc) {\n' +
+            [...(fromNative ? nativeRetries : retries)].map(pc => `    case ${pc}u: goto snow_exact_${pc};\n`).join('') +
+            '    default: goto unsupported;\n    }\n';
     }
     if (ram) {
         // A native region only writes X/Y. Internal P is a separate bank, so
@@ -411,20 +481,18 @@ export function emitGraph(graph, exactEntries, profile) {
         // Delay the range arithmetic until the cheap version guards pass.
         // Keeping these locals in the native arm also shortens their live ranges.
         code += guard ? `    if (${guard}) {\n` : '    {\n';
-        code += ram.header + `    if (${ram.guard}) {\n${dispatch(true)}${emitGroups(true)}    }\n    }\n`;
+        code += ram.header + `    if (${ram.guard}) {\n${native?.init ?? ''}${dispatch(true)}${emitGroups(true)}` +
+            (native ? emitExit(true) : '') + '    }\n    }\n';
     }
     code += dispatch(false) + emitGroups(false);
-    code += `${sideExit}:;\n${publish()}state->pc = snow_exit_pc;\n` +
-        '    if (snow_status >= 0) return snow_status;\n    switch (snow_exit_pc) {\n' +
-        [...retries].map(pc => `    case ${pc}u: goto snow_exact_${pc};\n`).join('') +
-        '    default: goto unsupported;\n    }\n}\n';
+    code += emitExit(false) + '}\n';
     const enter = pc => {
         const frame = loop ? ` && (state->sr & 0x8000u) && state->la == ${loop.last}u && state->lc && ` +
             `(state->sp & 15u) >= 2u && state->sc >= 2u && (state->stack[state->sp & 15u] >> 24) == ${loop.first}u` : '';
         return `    if (state->instructions_left >= ${Math.max(4, budgets?.get(pc) ?? 0)}u${frame}) { ` +
             (entrances.length > 1 ? `snow_graph_entry = ${pc}u; ` : '') + `goto snow_graph_${first}; }\n`;
     };
-    return { code, enter, budgets, ramSlots: ram?.slots ?? 0, fixedMode: !!fixedMode, opcodes };
+    return { code, enter, budgets, ramSlots: ram?.slots ?? 0, fixedMode: !!fixedMode, opcodes, nativeValues: native?.count ?? 0 };
 }
 
 export const graphHelpers = `

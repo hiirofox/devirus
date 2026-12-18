@@ -450,20 +450,19 @@ void SnowRotateAccumulator(SnowAotState *state, uint32_t accumulator, uint32_t l
         (rotated ? 0 : 4u) | ((rotated >> 20) & 8u);
 }
 
-uint32_t SnowEaAddress(SnowAotState *state, uint32_t ea, uint32_t *next_rn_out) {
+static inline __attribute__((always_inline)) uint32_t ea_from_values(
+    uint32_t ea, uint32_t base, uint32_t index, uint32_t modifier, uint32_t *next_rn_out) {
     uint32_t mode = (ea >> 3) & 7;
-    uint32_t rn = ea & 7;
-    uint32_t base = state->registers[16 + rn] & WORD_MASK;
-    if (state->sr & (COMPATIBILITY | 0x20000)) return UINT32_MAX;
+    base &= WORD_MASK;
     if (mode == 4) {
         if (next_rn_out) *next_rn_out = base;
         return base;
     }
-    uint32_t modifier = state->modifiers[rn] & WORD_MASK;
+    modifier &= WORD_MASK;
 
     int32_t delta = 0;
-    if (mode == 0) delta = -((int32_t)(state->registers[24 + rn] << 8) >> 8);
-    else if (mode == 1 || mode == 5) delta = (int32_t)(state->registers[24 + rn] << 8) >> 8;
+    if (mode == 0) delta = -((int32_t)(index << 8) >> 8);
+    else if (mode == 1 || mode == 5) delta = (int32_t)(index << 8) >> 8;
     else if (mode == 2 || mode == 7) delta = -1;
     else if (mode == 3) delta = 1;
     else return UINT32_MAX;
@@ -471,7 +470,7 @@ uint32_t SnowEaAddress(SnowAotState *state, uint32_t ea, uint32_t *next_rn_out) 
     uint32_t updated;
     if (!modifier && mode <= 1) {
         uint32_t rev = __builtin_bitreverse32(base);
-        uint32_t step = __builtin_bitreverse32(state->registers[24 + rn] & WORD_MASK);
+        uint32_t step = __builtin_bitreverse32(index & WORD_MASK);
         updated = __builtin_bitreverse32(mode ? rev + step : rev - step);
     } else updated = displaced_address(base, modifier, delta);
     if (updated == UINT32_MAX) return UINT32_MAX;
@@ -481,6 +480,13 @@ uint32_t SnowEaAddress(SnowAotState *state, uint32_t ea, uint32_t *next_rn_out) 
     }
     if (next_rn_out) *next_rn_out = updated;
     return mode == 7 ? updated : base;
+}
+
+uint32_t SnowEaAddress(SnowAotState *state, uint32_t ea, uint32_t *next_rn_out) {
+    if (state->sr & (COMPATIBILITY | 0x20000)) return UINT32_MAX;
+    const uint32_t rn = ea & 7u;
+    return ea_from_values(ea, state->registers[16 + rn], state->registers[24 + rn],
+        state->modifiers[rn], next_rn_out);
 }
 
 uint32_t SnowLuaAddress(SnowAotState *state, uint32_t ea) {

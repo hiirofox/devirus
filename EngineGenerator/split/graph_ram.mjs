@@ -216,10 +216,10 @@ static inline __attribute__((always_inline)) int snow_graph_ram_ready(
     return plan->bank[0] && plan->bank[1] && !(regs->sr & (COMPATIBILITY | 0x20000u));
 }
 
-static inline __attribute__((always_inline)) uint32_t snow_graph_banked_ea(
-    const SnowAotState *regs, const SnowGraphRam *plan, unsigned ea, uint32_t *next_out) {
+static inline __attribute__((always_inline)) uint32_t snow_banked_ea_from_base(
+    uint32_t base, const SnowGraphRam *plan, unsigned ea, uint32_t *next_out) {
     const unsigned mode = ea >> 3;
-    const uint32_t base = regs->registers[16u + (ea & 7u)] & WORD_MASK;
+    base &= WORD_MASK;
     int32_t delta = 0;
     if (mode == 0u) delta = -plan->index;
     else if (mode == 1u || mode == 5u) delta = plan->index;
@@ -228,6 +228,11 @@ static inline __attribute__((always_inline)) uint32_t snow_graph_banked_ea(
     const uint32_t next = plan->origin | ((base + (uint32_t)delta) & plan->mask);
     *next_out = mode == 5u ? base : next;
     return mode == 5u || mode == 7u ? next : base;
+}
+
+static inline __attribute__((always_inline)) uint32_t snow_graph_banked_ea(
+    const SnowAotState *regs, const SnowGraphRam *plan, unsigned ea, uint32_t *next_out) {
+    return snow_banked_ea_from_base(regs->registers[16u + (ea & 7u)], plan, ea, next_out);
 }
 
 static inline __attribute__((always_inline)) uint32_t snow_graph_ea(
