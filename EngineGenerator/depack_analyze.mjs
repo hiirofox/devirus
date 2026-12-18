@@ -41,26 +41,34 @@ function prepare(mode, name = mode, pages = hotPages, pcProfile) {
         ...(name === 'tracked' ? ['--track'] : [])]);
 }
 
-function build(name, mode, configure = []) {
+function build(name, mode, target, configure = []) {
     const dir = join(work, 'build-' + name);
     run('cmake', ['-S', join(root, 'train'), '-B', dir, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
         '-DSNOW_ENGINE=' + join(work, mode), ...configure]);
-    run('cmake', ['--build', dir, '--parallel', jobs]);
+    buildTarget(name, target);
     return dir;
 }
 
-function render(name, capture = true, env = process.env) {
+function buildTarget(name, target) {
+    run('cmake', ['--build', join(work, 'build-' + name), '--parallel', jobs, '--target', target]);
+}
+
+function train(name, env) {
+    run(join(work, 'build-' + name, 'snow_train' + exe), [], env);
+}
+
+function verify(name) {
+    buildTarget(name, 'snow_verify');
     const output = join(work, name + '.f32');
-    run(join(work, 'build-' + name, 'snow_train' + exe),
-        capture ? [output] : [], env);
+    run(join(work, 'build-' + name, 'snow_verify' + exe), [output]);
     return output;
 }
 
 function profileLayout() {
     prepare('reference', 'tracked', []);
-    build('tracked', 'tracked', ['-DSNOW_TRACK=ON', '-DSNOW_OPT_LEVEL=1']);
+    build('tracked', 'tracked', 'snow_train', ['-DSNOW_TRACK=ON', '-DSNOW_OPT_LEVEL=1']);
     const hits = join(work, 'pc-hits.txt');
-    render('tracked', false, { ...process.env, SNOW_HITS: hits });
+    train('tracked', { ...process.env, SNOW_HITS: hits });
     const pages = new Map();
     for (const [pc, count] of readGuestProfile(hits).hits) {
         const page = pc >>> 9;
@@ -75,8 +83,8 @@ function profileLayout() {
 }
 
 function validate(candidate) {
-    const reference = readFileSync(render('reference'));
-    const actual = readFileSync(render(candidate));
+    const reference = readFileSync(verify('reference'));
+    const actual = readFileSync(verify(candidate));
     if (!reference.equals(actual)) {
         const end = Math.min(reference.length, actual.length);
         let byte = 0;
@@ -102,9 +110,9 @@ function validate(candidate) {
 function pgo() {
     const source = join(work, 'release');
     const before = sourceHash(source);
-    const dir = build('instrumented', 'release', ['-DSNOW_INSTRUMENT=ON']);
+    const dir = build('instrumented', 'release', 'snow_train', ['-DSNOW_INSTRUMENT=ON']);
     const raw = join(work, 'snow.profraw');
-    render('instrumented', false, { ...process.env, LLVM_PROFILE_FILE: raw });
+    train('instrumented', { ...process.env, LLVM_PROFILE_FILE: raw });
     const compiler = readFileSync(join(dir, 'CMakeCache.txt'), 'utf8').match(/^CMAKE_C_COMPILER:[^=]+=(.+)$/m)?.[1].trim();
     if (!compiler) throw Error('Clang path is missing from CMakeCache.txt');
     const version = spawnSync(compiler, ['-dumpversion'], { encoding: 'utf8' }).stdout?.trim().split('.')[0];
@@ -113,7 +121,7 @@ function pgo() {
     const profdata = existsSync(versioned) ? versioned : existsSync(local) ? local : 'llvm-profdata' + exe;
     const profile = join(work, 'snow.profdata');
     run(profdata, ['merge', '-o', profile, raw]);
-    build('pgo', 'release', ['-DSNOW_PROFILE=' + profile]);
+    build('pgo', 'release', 'virus_abi', ['-DSNOW_PROFILE=' + profile]);
     if (sourceHash(source) !== before) throw Error('Release sources changed during PGO');
     const toolchain = spawnSync(compiler, ['--version'], { encoding: 'utf8' });
     if (toolchain.status !== 0) throw Error('Failed to identify the compiler');
@@ -162,12 +170,13 @@ if (stage === 'prepare' || stage === 'all') {
     prepare('reference');
     prepare('release');
 }
-if (stage === 'reference' || stage === 'all') build('reference', 'reference');
+if (stage === 'reference' || stage === 'all') build('reference', 'reference', 'snow_verify');
 if (stage === 'profile' || stage === 'all') profileLayout();
-if (stage === 'release') build('release', 'release');
+if (stage === 'release') build('release', 'release', 'snow_verify');
 if (stage === 'pgo' || stage === 'all') pgo();
 if (stage === 'validate') {
-    const candidate = existsSync(join(work, 'build-pgo', 'snow_train' + exe)) ? 'pgo' : 'release';
+    const candidate = existsSync(join(work, 'pgo.json')) &&
+        existsSync(join(work, 'build-pgo', 'CMakeCache.txt')) ? 'pgo' : 'release';
     if (candidate === 'pgo') verifiedPgo();
     validate(candidate);
 }

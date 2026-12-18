@@ -28,7 +28,9 @@ Windows x64，Intel Core i7-13650HX。参考与候选均使用 Clang 22.1.4 Rele
 
 候选较原始 AOT 用时减少 34.6%。Gearmulator 对照直接调用 DSP56300 的 AsmJit，使用同一固件和相同的复音、音高、音量与帧数序列，采用其独立的 HDI08 和 ESAI 模型。AOT 与 JIT 分别产生 303,036 和 302,651 个非零帧。此结果是两套 DSP 实现的吞吐量对照，等价输出的跨实现性能验收仍未完成。JIT 使用本机已有的 Release 库，源码目录 HEAD 为 `08d50cb565883e19f5e4325bc2f1da0ef6da5648`，本地 `dsp.h` 含已有改动。
 
-## 复测命令
+## 历史复测命令
+
+本节命令仅供历史参考。复现时须从当时的 Git 版本取出脚本和旧版 `snow_train --default-preset`。当前 `compare.mjs` 已改为仅对比两路 `snow_verify`。当前 Native PCM 基线见 [Verify.md](../../Verify.md)，Native/AsmJit 对比见 [StandardBench.md](../../StandardBench.md)。
 
 从 VS x64 开发者命令行配置原生 JIT 对照程序。参数指向已构建的 DSP56300 Release 库和匹配头文件。
 

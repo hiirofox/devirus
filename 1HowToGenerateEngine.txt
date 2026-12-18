@@ -17,9 +17,11 @@ Stages can be run independently in this order.
 
 prepare generates and splits the reference and untrained candidate. profile
 counts DSP instruction PCs in the headless reference and updates the candidate
-layout. pgo builds and trains LLVM instrumentation on the final candidate
-layout, then builds an optimized native archive. publish first verifies
-float32 PCM against the reference and moves the validated result to engine/.
+layout. pgo runs snow_train on the LLVM-instrumented candidate and then
+builds the optimized native archive. publish runs snow_verify on the reference
+and optimized candidate, compares float32 PCM, and moves the validated result
+to engine/. Both tools use the same fixed-seed workload: 25 seconds of
+captured audio after 0.8 seconds of discarded warmup.
 The previous engine is retained under EngineGenerator/work/.
 
 The release stage can build the uninstrumented profile-free candidate.

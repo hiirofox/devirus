@@ -1,0 +1,54 @@
+{
+  "reference": {
+    "artifact": "engine/native/lib/virus_abi.lib",
+    "artifactSha256": "d03ffa7dcad0c0327b72f3e106c5d6b7d38d60183b58e60f6e8036881b91099b",
+    "previousArtifactSha256": "de01e325cfdf0fa91c371cbfdfddc3ff44fe4f7e407e5a8d0380d40c24eb9ff4",
+    "publishedSourceSha256": "eef6ba8f95a52b39b7016d03574f1fd6b6161dd0db5ac43a636d102ae56b64c5",
+    "commandStreamSha256": "4c1fa81c0a163bb6aabf1229ab8887fab5205f0b6812d34785bb4caf143a04c1",
+    "target": "x86_64-pc-windows-msvc",
+    "firmware": "embedded"
+  },
+  "workload": {
+    "source": "EngineGenerator/workload.h",
+    "sourceGitBlob": "9c86a882cdbc13aa0f2daeaa7bebf60596270fc2",
+    "verifySourceGitBlob": "7422bcbe0a2c8ea9e824d0855b0a80bc3a755b1c",
+    "presetTableGitBlob": "d5dae3761958bfaf615f99406cc4b6d9f2ea2eb1",
+    "seed": "0x534e4f57",
+    "presetDraws": 25,
+    "presetSwitchSeconds": 1,
+    "noteSlots": 8,
+    "noteRange": [5, 125],
+    "noteHoldSeconds": 0.8,
+    "discardedWarmupSeconds": 0.8,
+    "audioSeconds": 25,
+    "sampleRate": 44100,
+    "blockFrames": 441,
+    "channels": 2,
+    "format": "Float32 little-endian; per block, left channel followed by right channel"
+  },
+  "expectedPcm": {
+    "frames": 1102500,
+    "nonzeroFrames": 1102500,
+    "bytes": 8820000,
+    "sha256": "965ea3d749197448024cfb1ab769e42f4ea7bc777727aff04bb0cf974f20fe29"
+  },
+  "performance": {
+    "cpu": "Intel Core i7-13650HX",
+    "os": "Windows x64",
+    "verifierBuild": "clang-cl 22.1.4, CMake Release",
+    "runs": 5,
+    "native": {
+      "cpuSeconds": [7.562500, 7.625000, 7.468750, 7.562500, 7.578125],
+      "wallSeconds": [7.642443, 7.766633, 7.680921, 7.675116, 7.666133],
+      "medianCpuPercent": 30.250,
+      "medianWallSeconds": 7.675116
+    },
+    "asmjit": {
+      "cpuSeconds": [5.375000, 5.312500, 5.390625, 5.359375, 5.390625],
+      "wallSeconds": [5.431110, 5.432731, 5.455374, 5.421537, 5.456777],
+      "medianCpuPercent": 21.500,
+      "medianWallSeconds": 5.432731
+    },
+    "notes": "Second five-run batch, fresh processes alternating Native and AsmJit without affinity pinning. First batch had two slow Native runs (63.500%, 65.125%). CPU% uses 25 seconds of captured audio as denominator; timing includes the discarded 0.8-second warmup, preset loads, MIDI, rendering and PCM copy, but not initialization, PCM checks or file I/O."
+  }
+}

@@ -306,8 +306,19 @@ int SnowBootRun(SnowAotState *state, SnowBootBus *bus, uint32_t budget) {
     for (;;) {
         state->instructions_left = budget;
         if (!budget) return SNOW_AOT_BUDGET;
-        for (unsigned ch = 0; ch < 6; ++ch) {
-            if (!bus->dma_deadline[ch] || bus->clock < bus->dma_deadline[ch]) continue;
+        uint32_t dma_slice = budget;
+        const uint64_t *deadlines = bus->dma_deadline;
+        /* Avoid walking the channels when there is no armed transfer. */
+        const unsigned dma_channels = (deadlines[0] | deadlines[1] | deadlines[2] |
+                                       deadlines[3] | deadlines[4] | deadlines[5]) ? 6u : 0u;
+        for (unsigned ch = 0; ch < dma_channels; ++ch) {
+            const uint64_t deadline = bus->dma_deadline[ch];
+            if (!deadline) continue;
+            if (deadline > bus->clock) {
+                const uint64_t remaining = deadline - bus->clock;
+                if (remaining < dma_slice) dma_slice = (uint32_t)remaining;
+                continue;
+            }
             uint32_t dcr = bus->dma_dcr[ch];
             uint32_t count = bus->dma_dco[ch] + 1;
             unsigned src_space = dcr & 3u;
@@ -354,19 +365,19 @@ int SnowBootRun(SnowAotState *state, SnowBootBus *bus, uint32_t budget) {
                 priority = host_priority;
             }
         }
-        unsigned dma_pending = 0;
-        unsigned dma_channel = 0;
-        unsigned dma_rank = 0;
-        for (unsigned ch = 0; ch < 6; ++ch) {
-            if (!(bus->dma_interrupt & (1u << ch))) continue;
-            unsigned pri = (bus->dma_dcr[ch] >> 17) & 3u;
-            if (!dma_pending || pri > dma_rank) { dma_rank = pri; dma_channel = ch; }
-            dma_pending = 1;
-        }
         /* The completed-transfer interrupt is a maskable level-2 request; the
          * DCR priority bits only arbitrate between DMA channels and do not gate
          * the CPU interrupt (matching the DSP56367 core). */
-        if (dma_pending && priority < 2 && ((state->sr >> 8) & 3) < 3) {
+        unsigned pending = bus->dma_interrupt & 0x3fu;
+        if (pending && priority < 2 && ((state->sr >> 8) & 3) < 3) {
+            unsigned dma_channel = (unsigned)__builtin_ctz(pending);
+            unsigned dma_rank = (bus->dma_dcr[dma_channel] >> 17) & 3u;
+            /* Visit channels in ascending order; ties keep the first channel. */
+            for (pending &= pending - 1; pending; pending &= pending - 1) {
+                const unsigned ch = (unsigned)__builtin_ctz(pending);
+                const unsigned rank = (bus->dma_dcr[ch] >> 17) & 3u;
+                if (rank > dma_rank) { dma_rank = rank; dma_channel = ch; }
+            }
             bus->interrupt_vector_offset = 0x18 + 2u * dma_channel;
             priority = 2;
         }
@@ -405,11 +416,9 @@ int SnowBootRun(SnowAotState *state, SnowBootBus *bus, uint32_t budget) {
             --budget;
         }
         int timer_active = (bus->timer_control[0] | bus->timer_control[1] | bus->timer_control[2]) & 1;
-        uint32_t slice = timer_active ? timer_budget(bus, budget) : budget;
-        for (unsigned ch = 0; ch < 6; ++ch) {
-            uint64_t deadline = bus->dma_deadline[ch];
-            if (deadline > bus->clock && deadline - bus->clock < slice) slice = (uint32_t)(deadline - bus->clock);
-        }
+        /* IRQ entry may have consumed one instruction since scanning DMA. */
+        uint32_t slice = budget < dma_slice ? budget : dma_slice;
+        if (timer_active) slice = timer_budget(bus, slice);
         if (bus->host_rx_count && !bus->host_rx_wait && (bus->host_control & 1)) {
             uint64_t age = bus->clock - bus->host_rx_clock;
             if (age < 200 && 200 - age < slice) slice = (uint32_t)(200 - age);

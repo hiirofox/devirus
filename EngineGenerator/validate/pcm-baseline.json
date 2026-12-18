@@ -1,0 +1,26 @@
+{
+  "workspaceHead": "82437d7a9beb69ac4f4cdcc0b20a0d8a72d3f0a9",
+  "reference": {
+    "artifact": "engine/native/lib/virus_abi.lib",
+    "artifactSha256": "de01e325cfdf0fa91c371cbfdfddc3ff44fe4f7e407e5a8d0380d40c24eb9ff4",
+    "publishedSourceSha256": "8f432f076ba891fd839cd808e9d2d94aa5c4b4b18ddfce3a3cc770a2a3f9b0c2",
+    "target": "x86_64-pc-windows-msvc",
+    "firmware": "embedded"
+  },
+  "workload": {
+    "source": "EngineGenerator/train/train.c",
+    "sourceGitBlob": "48a0f45492fc6467e830b9b45b65727dcbd261c6",
+    "presetTableGitBlob": "d5dae3761958bfaf615f99406cc4b6d9f2ea2eb1",
+    "arguments": ["<pcm-output.f32>"],
+    "sampleRate": 44100,
+    "channels": 2,
+    "format": "Float32 little-endian; per output block, all left samples followed by all right samples",
+    "presetIndices": [-1, 0, 1, 2, 3, 4, 5, 6],
+    "requestedVoices": [1, 3, 9, 27]
+  },
+  "expectedPcm": {
+    "frames": 2681280,
+    "bytes": 21450240,
+    "sha256": "9937dea9d5c43e631e59b8a65fbb75b8045dec1adb87b59394de5a0ee5083111"
+  }
+}
