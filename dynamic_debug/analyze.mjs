@@ -25,7 +25,7 @@ for (let i = 0; i < args.length; ++i) {
 const parent = parentPath ? JSON.parse(readFileSync(parentPath, 'utf8')) : null;
 if (parent) {
     if (report || options.has('address') || options.has('bad')) throw Error('--next uses the recording, address and value from its parent report.');
-    if (parent.schema !== 1 || parent.sameFailure !== true || !['dma-config', 'operand'].includes(parent.next?.kind) ||
+    if (parent.schema !== 1 || parent.sameFailure !== true || !['dma-config', 'operand', 'register'].includes(parent.next?.kind) ||
         typeof parent.events !== 'string' || !parent.events.endsWith('.events.txt')) throw Error('Parent report has no supported, verified next step.');
     report = parent.events;
 }
@@ -53,9 +53,11 @@ const bad = hexArg('bad', parent?.bad ?? originalStop.match(/\bpc=([0-9a-f]{6})\
 const hex = value => value.toString(16).padStart(6, '0');
 if (investigation.kind !== 'memory' && (!Number.isInteger(investigation.channel) || investigation.channel < 0 ||
     investigation.channel > 5 || !Number.isSafeInteger(investigation.clock) || investigation.clock < 0)) throw Error('Invalid DMA plan in parent report.');
-if (investigation.kind === 'operand' && (!Number.isInteger(investigation.pc) || investigation.pc < 0 ||
+if (['operand', 'register'].includes(investigation.kind) && (!Number.isInteger(investigation.pc) || investigation.pc < 0 ||
     investigation.pc > 0xffffff || !Number.isSafeInteger(investigation.writerClock) || investigation.writerClock < 0 ||
     investigation.writerClock > investigation.clock || !/^(?:DSR|DDR|DCO|DCR)$/.test(investigation.field ?? ''))) throw Error('Invalid operand plan in parent report.');
+if (investigation.kind === 'register' && (!Number.isInteger(investigation.reg) || investigation.reg < 16 || investigation.reg > 23))
+    throw Error('Register probe currently supports only R0–R7.');
 const sha = path => createHash('sha256').update(readFileSync(path)).digest('hex');
 const eventSha256 = sha(events), cfgSha256 = sha(join(engine, 'cfg.json')), bootSha256 = sha(join(engine, 'boot.c'));
 if (parent && (parent.eventSha256 !== eventSha256 || parent.cfgSha256 !== cfgSha256 || parent.bootSha256 !== bootSha256 ||
@@ -78,6 +80,8 @@ const header = `#ifndef SNOW_ANALYSIS_WATCH_H
 extern uint32_t *snow_analysis_watch;
 void SnowAnalysisValue(uint32_t old, uint32_t value, const char *source, int line);
 void SnowAnalysisOperand(SnowAotState *s, uint32_t pc);
+void SnowAnalysisReg(SnowAotState *s, uint32_t pc, uint32_t src, uint32_t dst);
+void SnowAnalysisAccLoad(SnowAotState *s, uint32_t pc, uint32_t rn, uint32_t space, uint32_t acc);
 static inline void SnowAnalysisStore(uint32_t *cell, uint32_t value, const char *source, int line) {
     if (cell == snow_analysis_watch && *cell != value) SnowAnalysisValue(*cell, value, source, line);
     *cell = value;
@@ -141,9 +145,11 @@ try {
     const files = [...new Set([...manifest.matchAll(/\b[\w]+\.c\b/g)].map(m => m[0]).concat(
         readdirSync(engine).filter(f => /\.h$/.test(f)), ['sources.cmake', 'cfg.json', 'boot.c', 'dsp_runtime.c', 'esai.c', 'params.c', 'virus_abi.c']))];
     const cfg = JSON.parse(readFileSync(join(engine, 'cfg.json'), 'utf8'));
-    const operand = investigation.kind === 'operand' ? cfg.instructions.find(i => i.pc === investigation.pc) : null;
-    if (investigation.kind === 'operand' && !operand) throw Error('Operand writer is not in this engine CFG.');
-    let stores = 0, operandSites = 0;
+    const hasOperand = ['operand', 'register'].includes(investigation.kind);
+    const operand = hasOperand ? cfg.instructions.find(i => i.pc === investigation.pc) : null;
+    if (hasOperand && !operand) throw Error('Operand writer is not in this engine CFG.');
+    const nearOperand = pc => pc < investigation.pc && pc >= investigation.pc - 0x80;
+    let stores = 0, operandSites = 0, registerSites = 0;
     const edits = [];
     for (const file of files) {
         const from = join(engine, file), to = join(snapshot, file);
@@ -170,6 +176,36 @@ try {
                 ++count; ++operandSites;
                 return `${line}\n    SnowAnalysisOperand(state, ${operand.pc}u);`;
             });
+        }
+        if (investigation.kind === 'register') {
+            text = text.replace(/^(    int r2r_(\d+)(?:_\d+)? = Snow(?:MoveRegToReg|WriteMoveDest)\((state|&snow_regs), (\d+)u, (\d+)u(?:, mvval_\d+(?:_\d+)?)?\);)$/gm,
+                (statement, _, pc, p, src, dst) => {
+                    if (+dst !== investigation.reg || !nearOperand(+pc)) return statement;
+                    ++count; ++registerSites;
+                    const symbol = statement.match(/\br2r_\d+(?:_\d+)?\b/)[0];
+                    return `${statement}\n    if (${symbol} == 0) SnowAnalysisReg(${p}, ${pc}u, ${src}u, ${dst}u);`;
+                });
+            text = text.replace(/^(    int eastatus_(\d+)(?:_\d+)? = SnowMemoryEa(?:Linear)?\((state|&snow_regs), (\d+)u, [01]u, [01]u, \d+u\);)$/gm,
+                (statement, _, pc, p, ea) => {
+                    const mode = +ea >> 3, rn = +ea & 7;
+                    if (rn + 16 !== investigation.reg || ![0, 1, 2, 3, 7].includes(mode) || !nearOperand(+pc)) return statement;
+                    ++count; ++registerSites;
+                    const symbol = statement.match(/\beastatus_\d+(?:_\d+)?\b/)[0];
+                    return `${statement}\n    if (${symbol} == 0) SnowAnalysisReg(${p}, ${pc}u, 254u, ${investigation.reg}u);`;
+                });
+            text = text.replace(/^(    int eastatus_(\d+)(?:_\d+)? = SnowMemoryEa(?:Linear)?\((state|&snow_regs), (\d+)u, ([01])u, 0u, (14|15)u\);)$/gm,
+                (statement, _, pc, p, ea, space, acc) => {
+                    if ((+ea >> 3) !== 4 || !nearOperand(+pc)) return statement; // (Rn), unchanged across this load
+                    ++count;
+                    const symbol = statement.match(/\beastatus_\d+(?:_\d+)?\b/)[0];
+                    return `${statement}\n    if (${symbol} == 0) SnowAnalysisAccLoad(${p}, ${pc}u, ${+ea & 7}u, ${space}u, ${+acc - 14}u);`;
+                });
+            text = text.replace(/^(    (state|snow_regs)->registers\[(\d+)\] = \*cell_(\d+) & 0xffffffu;)$/gm,
+                (statement, _, p, dst, pc) => {
+                    if (+dst !== investigation.reg || !nearOperand(+pc)) return statement;
+                    ++count; ++registerSites;
+                    return `${statement}\n    SnowAnalysisReg(${p}, ${pc}u, 255u, ${dst}u);`;
+                });
         }
         if (file === 'boot.c') {
             text = insertOnce(text, 'int SnowBootRun(SnowAotState *state, SnowBootBus *bus, uint32_t budget) {',
@@ -199,7 +235,15 @@ try {
                 '    fprintf(stderr, "[operand] clock=%" PRIu64 " pc=%06x sr=%06x A=%014" PRIx64 " B=%014" PRIx64,\n' +
                 '        analysis_clock, pc, s->sr, s->accumulators[0], s->accumulators[1]);\n' +
                 '    for (unsigned i = 4; i < 32; ++i) fprintf(stderr, " r%u=%06x", i, s->registers[i]);\n' +
-                '    fputc(\'\\n\', stderr);\n}\n' : '') + text;
+                '    fputc(\'\\n\', stderr);\n}\n' +
+                'void SnowAnalysisReg(SnowAotState *s, uint32_t pc, uint32_t src, uint32_t dst) {\n' +
+                `    if (analysis_clock < UINT64_C(${Math.max(0, investigation.writerClock - 8192)}) || analysis_clock > UINT64_C(${investigation.writerClock})) return;\n` +
+                '    fprintf(stderr, "[reg-write] clock=%" PRIu64 " pc=%06x source=%s source_reg=%u dest_reg=%u value=%06x A=%014" PRIx64 " B=%014" PRIx64 "\\n",\n' +
+                '        analysis_clock, pc, src == 254u ? "agu" : src == 255u ? "absolute-load" : "register-move", src, dst, s->registers[dst] & 0xffffffu, s->accumulators[0], s->accumulators[1]);\n}\n' +
+                'void SnowAnalysisAccLoad(SnowAotState *s, uint32_t pc, uint32_t rn, uint32_t space, uint32_t acc) {\n' +
+                `    if (analysis_clock < UINT64_C(${Math.max(0, investigation.writerClock - 8192)}) || analysis_clock > UINT64_C(${investigation.writerClock})) return;\n` +
+                '    fprintf(stderr, "[acc-load] clock=%" PRIu64 " pc=%06x space=%u address=%06x acc=%u value=%014" PRIx64 "\\n",\n' +
+                '        analysis_clock, pc, space, s->registers[16 + rn] & 0xffffffu, acc, s->accumulators[acc]);\n}\n' : '') + text;
         } else if (count) text = '#include "analysis_watch.h"\n#line 1 "' + file + '"\n' + text;
         if (count) edits.push(`${file}=${count}`);
         stores += count;
@@ -209,6 +253,7 @@ try {
     reportText += `- Instrumented store statements: ${stores} (${edits.join(', ')})\n`;
     if (!stores) throw Error('No store sites instrumented; generated source layout changed.');
     if (operand && !operandSites) throw Error('No generated entry to observe the operand writer.');
+    if (investigation.kind === 'register' && !registerSites) throw Error('No supported local definition to probe.');
     if (run('cmake', ['-S', debug, '-B', build, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release', `-DCMAKE_C_COMPILER=${clang}`, `-DSNOW_ENGINE=${snapshot}`, '-DBUILD_TESTING=OFF'], buildLog) !== 0 ||
         run('cmake', ['--build', build, '--parallel', '8'], buildLog, true) !== 0) throw Error(`Build failed: ${buildLog}`);
     const replay = run(join(build, 'dynamic_debug.exe'), ['--replay', events], replayLog);
@@ -222,7 +267,7 @@ try {
     result.replayExit = replay;
     result.replayStop = replayStop?.trim() ?? null;
     result.sameFailure = replay === 3 && !!stopKey(replayStop) && stopKey(originalStop) === stopKey(replayStop);
-    const fields = line => Object.fromEntries([...line.matchAll(/\b([a-z_]+)=([^\s]+)/gi)].map(m => [m[1], m[2]]));
+    const fields = line => Object.fromEntries([...line.matchAll(/\b([a-z_][a-z_0-9]*)=([^\s]+)/gi)].map(m => [m[1], m[2]]));
     const last = changes.at(-1);
     let dma = null;
     if (result.sameFailure && last && matches.at(-1) === last && fields(last).phase === 'dma') {
@@ -264,15 +309,36 @@ try {
                     writerClock: Number(writer.clock), value: writer.value };
         }
         if (operand) {
-            const samples = lines.filter(line => line.startsWith('[operand]'));
             const writer = lastByField[investigation.field];
-            result.operand = { instruction: operand, samples: samples.slice(-16), writer };
+            const cutoff = lines.findLastIndex(line => line.startsWith('[dma-config]') && fields(line).field === investigation.field);
+            const beforeWriter = lines.slice(0, Math.max(0, cutoff));
+            const samples = beforeWriter.filter(line => line.startsWith('[operand]'));
+            const sample = samples.at(-1);
+            const reg = operand.registerCode;
+            const directR = operand.operation === 'mmio' && operand.mmio?.access === 'write' && operand.mmioRegister &&
+                !operand.mmioAccumulator && Number.isInteger(reg) && reg >= 16 && reg <= 23;
             const matched = cfgMatches && writer?.pc === hex(operand.pc) && writer.value === investigation.value &&
-                Number(writer.clock) === investigation.writerClock && samples.length > 0;
-            result.outcome = matched ? 'operand-entry-observed' : 'inconclusive';
+                Number(writer.clock) === investigation.writerClock && !!sample;
+            const valueMatches = matched && directR && fields(sample)[`r${reg}`] === writer.value;
+            result.operand = { instruction: operand, samples: samples.slice(-16), writer, valueMatches };
+            result.outcome = valueMatches ? 'operand-value-matched' : matched ? 'operand-entry-observed' : 'inconclusive';
+            if (investigation.kind === 'operand' && valueMatches)
+                result.next = { ...investigation, kind: 'register', reg };
             extra += `## Operand candidate\n\n- ${investigation.field} write value: \`$${writer?.value ?? 'unknown'}\`\n` +
-                '- Entry samples are not a proof of the last definition of a register. No further step is emitted without an observed source writer.\n\n' +
+                `- Direct source register matches the configured value: ${valueMatches}\n` +
+                '- Entry samples are not a proof of the last definition of a register.\n\n' +
                 '```text\n' + JSON.stringify(operand) + '\n' + (samples.slice(-12).join('\n') || '(no entry sample)') + '\n```\n\n';
+            if (investigation.kind === 'register') {
+                const definitions = lines.slice(0, sample ? lines.lastIndexOf(sample) : 0)
+                    .filter(line => /^\[(?:reg-write|acc-load)\]/.test(line));
+                const observed = definitions.findLast(line => line.startsWith('[reg-write]'));
+                const matchingDefinition = valueMatches && !!observed && fields(observed).value === writer.value;
+                result.register = { reg, matchingDefinition, latest: observed ? fields(observed) : null, samples: definitions.slice(-16) };
+                result.outcome = matchingDefinition ? 'local-register-source-observed' : 'inconclusive';
+                extra += `## Register provenance: R${reg - 16}\n\n` +
+                    'Last observed local definition before the MOVEP operand. The probe only covers nearby register moves, absolute cell loads and selected effective-address updates; this is not a complete register def-use trace.\n\n' +
+                    '```text\n' + (definitions.slice(-12).join('\n') || '(no local definition sampled)') + '\n```\n\n';
+            }
         }
     }
     reportText += `- Replay exit: ${replay}\n- Same operation/frame/PC: ${result.sameFailure}\n- Outcome: ${result.outcome}\n` +

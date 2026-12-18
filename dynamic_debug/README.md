@@ -48,6 +48,14 @@ node dynamic_debug/analyze.mjs
 node dynamic_debug/analyze.mjs dynamic_debug/err_report/20261218-221426-331-24148.events.txt --address=53e9c --bad=000005
 ```
 
-脚本只对 `engine/` 的临时副本插桩，重新编译并无声卡重放一次。摘要、编译日志和重放日志带时间戳保存在 `dynamic_debug/err_report_analyze/`，临时引擎和构建在结束后删除。按物理指针捕获生成代码和 runtime 中启用的存储探针（包括 DMA 的逐字复制）；切片边界还会记录没有匹配到具体存储点的变化（`boundary-only`）。后者不指认 writer。`--bad` 默认取原故障 PC，分析数据错误时请按实际坏值传入。
+脚本只对 `engine/` 的临时副本插桩，重新编译并无声卡重放一次。摘要（Markdown 和 JSON）、编译日志和重放日志带时间戳保存在 `dynamic_debug/err_report_analyze/`，临时引擎和构建在结束后删除。按物理指针捕获生成代码和 runtime 中启用的存储探针（包括 DMA 的逐字复制）；切片边界还会记录没有匹配到具体存储点的变化（`boundary-only`）。后者不指认 writer。`--bad` 默认取原故障 PC，分析数据错误时请按实际坏值传入。
+
+### 从上一轮继续追溯
+
+```powershell
+node dynamic_debug/analyze.mjs --next 'dynamic_debug/err_report_analyze/<上一轮报告>.json'
+```
+
+每次 `--next` 读取脚本生成的一个 JSON，复用原始录制，并输出新的报告。Markdown 末尾给出可复制的下一轮命令；旧的纯 Markdown 报告不能直接续跑，可从原始 `.session.log` 或 `.events.txt` 重建首轮。当前支持的链是：**共享物理字 → DMA 通道及完成时刻 → DSR/DDR/DCO/DCR 配置 → DDR 的 MOVEP 操作数 → 附近的寄存器写入**。最后一层仅监视局部寄存器传送和绝对地址读入，不是通用的寄存器数据流分析。故障位置不一致、配置不能解释传输、或没有可靠的探针证据时，不会生成下一步。续跑会校验录制、CFG 和 `boot.c` 的哈希；请使用同一份生成引擎。
 
 可用 `-DSNOW_ENGINE=<绝对路径>` 切换到另一个已生成并 split 的源目录（需 `cfg.json` 及 `hot_*/part_*`）。调试构建不回用 PGO 数据，也不用于性能比较。交互录制时会同步写事件文件，音频表现不应作为实时性能依据。
