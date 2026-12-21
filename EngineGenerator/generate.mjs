@@ -116,6 +116,8 @@ observedTargets.push(
     { callSite: 0x550a6, target: 0x550f1 },
 );
 observedTargets.push({ callSite: 0x54be8, target: 0x57d74 });
+// Polyphonic key pressure handler.
+observedTargets.push({callSite: 0x522cc, tableWord: 0x482cc, target: memory.X[0x482cc]});
 
 // Uploaded voice modules end in JMP (R5). The following $000200
 // separates modules and is not the first instruction of the next one.
@@ -150,6 +152,13 @@ for (let desc = 0x40001; desc < 0x5fffd; desc++) {
     const f0 = memory.X[desc];
     const f1 = memory.X[desc + 1];
     const f2 = memory.X[desc + 2];
+    // Voice modules can store a small argument instead of a second
+    // callback in f2 (e.g. preset 5545). Match the inline code header.
+    if (f0 === desc + 6 && f1 >= desc - 32 && f1 < desc &&
+        memory.X[desc + 4] === 0 && readProgram(desc + 5) === 0x000200 &&
+        (readProgram(f0) === 0x60db00 || readProgram(f0) === 0x64db00) &&
+        !atmDescriptors.has(desc))
+        observedTargets.push({callSite: 0x0e89, tableWord: desc, target: f0});
     if (f0 >= 0x40000 && f0 < 0x60000 && f0 === f2 && f1 >= 0x40000 && f1 < desc && desc - f1 <= 32 && readProgram(desc - 1) === 0x00000c) {
         if (f0 === desc + 6 && desc >= 0x58e00 && desc < 0x59700) observedTargets.push({callSite: 0x54c12, target: f0});
         if (f0 === desc + 6 && atmDescriptors.has(desc))
@@ -202,6 +211,10 @@ const patchWords = new Map([
     [0x492, voiceWords], [0x4e4, voiceWords],
     [0x4cc, [readProgram(0x703), readProgram(0x704)]],
     [0x4d9, [readProgram(0x705), readProgram(0x706)]],
+    // MOVEM installs NOPs and selects the parallel operation at $4d8.
+    [0x4c3, [0]], [0x4cf, [0]], [0x4da, [0]], [0x4ec, [0]], [0x508, [0]],
+    [0x4d8, [readProgram(0x664), readProgram(0x665), readProgram(0x666)]],
+    [0x174b, [0x051415]], // uploaded Bcc variant, same target, condition GE
     [0x4a0, [0x0c052b]],
     [0x4a1, [0x0c053f]], [0x507, [0]],
     [0x4f829, [0]], [0x4f839, [0x4dd058]], [0x4f861, [0]], [0x4f875, [0x14e178]], 

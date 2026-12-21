@@ -16,6 +16,7 @@ const watchedBootWrites = new Set([
 const wordRegister = code => (code >= 4 && code <= 7) || (code >= 16 && code <= 39);
 const accumulatorSlice = code => code >= 8 && code <= 13;
 const supportedAluOps = new Set([
+    0x07, 0x0f, // CMPM B,A and CMPM A,B
     0x00, 0x01, 0x02, 0x03, 0x05, 0x0a, 0x09, 0x0b, 0x0d, 0x10, 0x11, 0x13, 0x14, 0x16, 0x1e, 0x17, 0x18, 0x19, 0x1b, 0x1c, 0x1f,
     0x22, 0x23, 0x26, 0x27, 0x2a, 0x2b, 0x2e, 0x2f, 0x32, 0x33, 0x36, 0x37, 0x3a, 0x3b, 0x3e, 0x3f,
     ...[0x40, 0x50, 0x60, 0x70].flatMap(b => [0, 1, 2, 3, 4, 5, 6, 7].flatMap(o => [b | o, b | 8 | o])),
@@ -76,7 +77,9 @@ export function decode(read, pc) {
         const d1 = 14 + d;
         const s2 = 16 + ((opcode >>> 8) & 7);
         const d2 = 16 + (opcode & 7);
-        return make('Tcc', { condition, s1, d1, ...(hasR ? { s2, d2 } : {}),
+        // 00000010 CCCC 1ttt 0ooo oTTT transfers only the address pair.
+        if (hasR) return make('Tcc', { condition, s1: s2, d1: d2, operation: 'tcc' });
+        return make('Tcc', { condition, s1, d1,
             ...(s1 !== null ? { operation: 'tcc' } : { reason: 'Tcc source encoding unavailable' }) });
     }
     /* Tcc S1,D1 S2,D2: conditional accumulator/register move plus an address
@@ -142,9 +145,8 @@ export function decode(read, pc) {
         });
     }
     if (match(opcode, 0xfffc80, 0x012480)) {
-        const opGroup = (opcode >>> 8) & 3; // 0: DMACss, 1: DMACsu, 2: MAC/MPYsu, 3: MAC/MPYuu
-        const isMpy = opGroup >= 2 && (opcode & 0x40) !== 0;
-        const isDmac = opGroup < 2 || (opGroup === 2 && (opcode & 0x40) !== 0 && false); // 0x01248x=DMACss, 0x01258x=DMACsu
+        const opGroup = (opcode >>> 8) & 3; // DMAC: s1Sdk, MAC: 01sdk, MPY: 11sdk
+        const isMpy = opGroup === 3;
         const d = (opcode >>> 5) & 1;
         const k = (opcode >>> 4) & 1;
         const qqqq = opcode & 15;
@@ -154,9 +156,9 @@ export function decode(read, pc) {
             [5, 5], [7, 7], [4, 5], [6, 7], [7, 4], [4, 6], [6, 5], [5, 7],
         ];
         const [s1, s2] = pairs[qqqq];
-        const signed1 = opGroup === 0 || opGroup === 1 || opGroup === 2;
-        const signed2 = opGroup === 0;
-        const mnemonic = opGroup === 0 ? 'DMACss' : opGroup === 1 ? 'DMACsu' : isMpy ? (opGroup === 2 ? 'MPYsu' : 'MPYuu') : (opGroup === 2 ? 'MACsu' : 'MACuu');
+        const signed1 = (opcode & 0x40) === 0;
+        const signed2 = signed1 && opGroup === 0;
+        const mnemonic = (opGroup < 2 ? 'DMAC' : isMpy ? 'MPY' : 'MAC') + (signed2 ? 'ss' : signed1 ? 'su' : 'uu');
         return make(mnemonic, {
             operation: 'mul-mixed',
             isDmac: opGroup < 2,

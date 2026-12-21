@@ -305,7 +305,9 @@ function emitAluC(lines, id, alu) {
         }
         return;
     }
-    {
+    if ((alu & 0xf7) === 0x07) {
+        lines.push(`    uint64_t sfull_${id} = state->accumulators[${1 - d}];`);
+    } else {
         const reg = [4, 6, 5, 7][jj];
         lines.push(
             `    int64_t rsext_${id} = (int64_t)((int32_t)(state->registers[${reg}] << 8) >> 8);`,
@@ -487,7 +489,7 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
                 `    if ((state->sr & 0x126000u) != 0) goto unsupported;`,
                 `    int64_t mm_v0_${id} = ${i.signed1 ? `(int64_t)((int32_t)(state->registers[${i.s1}] << 8) >> 8)` : `(int64_t)(uint64_t)(state->registers[${i.s1}] & 0xffffffu)`};`,
                 `    int64_t mm_v1_${id} = ${i.signed2 ? `(int64_t)((int32_t)(state->registers[${i.s2}] << 8) >> 8)` : `(int64_t)(uint64_t)(state->registers[${i.s2}] & 0xffffffu)`};`,
-                `    int64_t mm_frac_${id} = (mm_v0_${id} * mm_v1_${id}) << 1;`
+                `    int64_t mm_frac_${id} = (mm_v0_${id} * mm_v1_${id}) * 2;`
             );
             let baseExpr = '0';
             if (!i.isMpy) {
@@ -711,11 +713,15 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
             else if (base === 6) condExpr = `(tccsr_${id} & 64u) == 0`;
             else condExpr = `((tccnv_${id} & 2u) | (tccsr_${id} & 4u)) == 0`;
             if (invert) condExpr = `!(${condExpr})`;
-            lines.push(
-                `    if (${condExpr}) {`,
-                `        int tcc1_${id} = SnowMoveRegToReg(state, ${i.s1}u, ${i.d1}u);`,
-                `        if (tcc1_${id} != 0) return tcc1_${id};`
-            );
+            lines.push(`    if (${condExpr}) {`);
+            if ((i.s1 === 14 || i.s1 === 15) && (i.d1 === 14 || i.d1 === 15)) {
+                lines.push(`        state->accumulators[${i.d1 - 14}] = state->accumulators[${i.s1 - 14}];`);
+            } else {
+                lines.push(
+                    `        int tcc1_${id} = SnowMoveRegToReg(state, ${i.s1}u, ${i.d1}u);`,
+                    `        if (tcc1_${id} != 0) return tcc1_${id};`
+                );
+            }
             if (i.s2 !== undefined) {
                 lines.push(
                     `        int tcc2_${id} = SnowMoveRegToReg(state, ${i.s2}u, ${i.d2}u);`,

@@ -1,6 +1,6 @@
 #include "snow_boot.h"
 
-uint64_t g_snow_boot_clock;
+_Thread_local uint64_t g_snow_boot_clock;
 
 uint32_t SnowAotRunInterruptTarget(uint32_t offset);
 uint32_t SnowAotRunTimerTarget(uint32_t offset, uint32_t word);
@@ -369,7 +369,10 @@ int SnowBootRun(SnowAotState *state, SnowBootBus *bus, uint32_t budget) {
          * DCR priority bits only arbitrate between DMA channels and do not gate
          * the CPU interrupt (matching the DSP56367 core). */
         unsigned pending = bus->dma_interrupt & 0x3fu;
-        if (pending && priority < 2 && ((state->sr >> 8) & 3) < 3) {
+        /* SnowInterruptPush installs mask 2 for this handler. A transfer
+         * started by the handler can finish before RTI. Leave it pending
+         * until the mask drops, or the second entry clobbers its save area. */
+        if (pending && priority < 2 && ((state->sr >> 8) & 3) < 2) {
             unsigned dma_channel = (unsigned)__builtin_ctz(pending);
             unsigned dma_rank = (bus->dma_dcr[dma_channel] >> 17) & 3u;
             /* Visit channels in ascending order; ties keep the first channel. */

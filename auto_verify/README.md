@@ -1,0 +1,38 @@
+# Virus TI 自动差分验证
+
+在仓库根目录打开 VS 2022 x64 Developer PowerShell。需要 Node、Python 3.12+、Ninja、CMake、clang-cl、项目固件和预设表。首次按 [StandardBench](../StandardBench.md) 的准备步骤检出指定版本的 dsp56300 和 asmjit。已有这两个目录时直接执行以下命令。
+
+```powershell
+python -c "import sys; sys.path.insert(0, 'sd88me_route'); import generate; generate.prepare()"
+cmake -S auto_verify -B auto_verify/build-local -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl
+cmake --build auto_verify/build-local --parallel 12
+ctest --test-dir auto_verify/build-local --output-on-failure
+Set-Location auto_verify
+.\build-local\auto_verify.exe
+```
+
+默认在构建目录的 gen 下生成当前 AOT，不修改发布库。要验证指定版本，另建构建目录，配置时传入 `-DSNOW_ENGINE=D:/path/to/engine`，目录应含同版生成源码和 native 包。旧版引擎须确保运行时支持多线程，否则请用单线程。
+
+## 挂机与复现
+
+无参数时启动 16 个线程，Ctrl+C 结束。下列命令从 auto_verify 目录执行。
+
+```powershell
+.\build-local\auto_verify.exe --seconds 600 --threads 16 --seed 123 --reports reports
+.\build-local\auto_verify.exe --check 0 17 441 2825
+$record = Get-ChildItem reports -Recurse -Filter *.events.txt | Sort-Object LastWriteTime -Descending | Select-Object -First 1
+if ($record) { .\build-local\auto_verify.exe --replay $record.FullName }
+```
+
+时限按实际时间计算。每个任务每 88200 个音频帧切换一次音色，随机发送音符、弯音、控制器和复音触后。最多同时按下 32 个不同键，按键时间 0.4 到 12 秒。换音色会重载合成器状态，跨段的松键仍按原时刻发送，实际发声可能提前结束。每个任务使用独立种子，多线程的任务分配顺序取决于调度，精确复现请用录制。
+
+进度行汇总全部线程。presets 是加载尝试次数，full2s 是完整通过的段数，errors 是已保存的错误数，audio_s 是成功比较的累计音频秒数。定时结束即使有报告也正常退出，需查看 errors。写报告失败会停止运行。默认报告目录是当前工作目录下的 reports，每次运行独立建目录，长期运行请留意磁盘空间。
+
+- 每次发现 DSP 返回错误或 PCM 差异，保存当前音色段的 SNOW_DEBUG_V1 输入序列和同名 .session.log，随后重建实例并更换种子。日志包含首个差异、双路哈希、寄存器、栈和 DMA 状态。进程级崩溃或死锁没有隔离恢复。
+- --replay 对当前两路重放输入，不要求旧返回码仍然出现。--check 对每个音色渲染 0.4 秒，在第 2205 帧按下中央 C。两种模式通过返回 0，发现差异返回 1，参数或文件错误返回 2。audible_passes 统计含非零样本的通过项。
+
+## 比较范围
+
+dsp563_asmjit_pcm_ref 是静态参考库。两路独立初始化，参考器使用原生引擎的预热及音色载入状态，随后由 DSP56300 AsmJit 执行 DSP 指令，使用项目的外设和调度。启动、载入和共用外设中的共性错误可能漏检。差异也可能来自参考器或调度，需要结合录制定位。
+
+双路以 44.1 kHz、每块至多 441 帧渲染，在事件边界切块。逐帧比较左右声道 float32 位模式，另按小端 LR 交错字节计算 FNV-1a 64 位哈希。
