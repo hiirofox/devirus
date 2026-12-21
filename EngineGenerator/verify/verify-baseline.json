@@ -9,7 +9,7 @@
     "firmware": "embedded"
   },
   "workload": {
-    "source": "EngineGenerator/workload.h",
+    "source": "EngineGenerator/verify/workload.h",
     "sourceGitBlob": "9c86a882cdbc13aa0f2daeaa7bebf60596270fc2",
     "verifySourceGitBlob": "7422bcbe0a2c8ea9e824d0855b0a80bc3a755b1c",
     "presetTableGitBlob": "d5dae3761958bfaf615f99406cc4b6d9f2ea2eb1",

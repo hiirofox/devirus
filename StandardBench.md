@@ -1,12 +1,22 @@
-# devirus Native 与 AsmJit 性能对比
+# Virus TI Native 与 AsmJit 性能评测
 
-标准对比只有两路：已发布的 `engine/native/lib/virus_abi.lib`（`ROUTE_MODE=existing`）与 DSP56300 x64 AsmJit（`ROUTE_MODE=jit`）。sd88me 的 AOT 和解释器不参与。两路都编译同一个 [`verify.c`](EngineGenerator/verify/verify.c)，共用 [`workload.h`](EngineGenerator/workload.h) 和预设表：25 秒录制音频加 0.8 秒丢弃预热、44.1 kHz、每输出块 441 帧、同一固定种子的 25 次预设抽取，以及 8 个错峰更新的音符槽。对比不打开声卡。
+在仓库根目录的 Windows PowerShell 运行。默认两路共用 10 秒墙钟时间。参数是正整数秒。
 
-## 准备与构建
+```powershell
+powershell -ExecutionPolicy Bypass -File bench/run.ps1
+powershell -ExecutionPolicy Bypass -File bench/run.ps1 60
+```
 
-在仓库根目录的 VS x64 Developer PowerShell 中运行，需要 Node、CMake、Ninja 和 ClangCL。准备已发布的 Native 库及同源的 `firmware/snow_command_stream_be.bin`。Native 从库内读取固件，AsmJit 从同一命令流生成嵌入文件。Native 发布入口见 [1HowToGenerateEngine.txt](1HowToGenerateEngine.txt)。
+脚本加载 VS x64 环境，配置 Release、增量编译并运行。每次发布新 Native 库后用此入口重新链接。已有最新构建时也可以直接运行以下命令。
 
-如果还没有 `sd88me_route/dsp56300`，执行：
+```powershell
+node bench/bench.mjs
+node bench/bench.mjs --seconds 60
+```
+
+## 构建依赖
+
+需要 VS 2022 C++ x64 工具链及 Windows SDK、clang-cl、CMake、Ninja、Node.js 20+。准备 [已发布引擎](1HowToGenerateEngine.txt)、同源的 `firmware/snow_command_stream_be.bin` 和预设表。首次准备 JIT 需要 Python 3.12+ 和 Git。没有 sd88me_route/dsp56300 时执行以下命令。
 
 ```powershell
 git clone --no-checkout https://github.com/sd88me/dsp56300.git sd88me_route/dsp56300
@@ -14,44 +24,39 @@ git -C sd88me_route/dsp56300 checkout --detach 7725f4f8210fcdfed3e4966e1442c5756
 git -C sd88me_route/dsp56300 submodule update --init source/asmjit
 ```
 
-首次构建或固件变更后，使用 Python 3.12+ 准备 JIT 源码和固件：
+如更换了 DSP 源码版本或固件文件时间戳未更新，可以手动刷新 JIT 输入，再运行 run.ps1。
 
 ```powershell
-python -c "import sys; sys.path.insert(0, 'sd88me_route'); import generate; generate.prepare(); print(generate.embed(generate.DEFAULT_FIRMWARE))"
+py -3.12 -c "import sys; sys.path.insert(0, 'sd88me_route'); import generate; generate.prepare(); generate.embed(generate.DEFAULT_FIRMWARE)"
 ```
 
-`prepare()` 从固定提交 `7725f4f8210fcdfed3e4966e1442c57567cf179a` 提取 DSP 源码；AsmJit 子模块基线为 `3577608cab0bc509f856ebf6e41b2f9d9f71acc4`。
+## 评测内容
 
-```powershell
-$clang = 'D:/Program Files/LLVM/bin/clang-cl.exe'
-foreach ($mode in 'existing', 'jit') {
-    $build = "sd88me_route/build/$mode"
-    cmake -S sd88me_route -B $build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DROUTE_MODE=$mode" "-DCMAKE_C_COMPILER=$clang" "-DCMAKE_CXX_COMPILER=$clang"
-    if ($LASTEXITCODE -ne 0) { throw "Configure failed for $mode" }
-    cmake --build $build --parallel 4 --target snow_verify
-    if ($LASTEXITCODE -ne 0) { throw "Build failed for $mode" }
-}
-```
+[控制器](bench/bench.mjs) 启动两个独立进程。它们用同一份 [runner.cpp](bench/runner.cpp) 调用 Virus ABI，分别链接下列引擎，不打开声卡。
 
-替换 Native 库后重新构建 `existing`，确保链接待测库。
+| 进程 | 链接对象 |
+| --- | --- |
+| bench/build/bench_native.exe | 根目录 mintest 使用的 engine/native/lib/virus_abi.lib |
+| bench/build/bench_asmjit.exe | sd88me_route 的 ROUTE_MODE=jit，使用其 mintest 的完整引擎和外设 |
 
-## 运行与解读
+- 启动前核对固件命令流和构建产物时间。各自初始化并预热 0.5 秒音频，随后开始计时。编译、启动和预热均不占用指定预算。
+- 固定种子 `0x71af2305`，每 20 秒音频循环同一段演奏，包含 10 个预设，每 2 秒音频换一次。循环边界释放剩余按键。全程保持同一引擎实例。
+- 键号 24–108，最多同时按下 32 个不同键，计划按键时间 0.4–12 秒。包含随机力度、弯音、CC 和复音触后。换音色时先松键，再重发仍按住的音符。循环、切换和停止会截断部分音符，按键数与固件声部数可能不同。
+- 44.1 kHz 双声道，每块至多 441 帧，在事件边界分块。每轮向两路发送相同的 0.1 秒音频负载，顺序逐轮交替。两路完成后检查墙钟截止时间，允许超出最后一轮耗时。机器速度决定实际完成的轮数，两路在一次运行内的总帧数严格相同。
+- 该固定曲目用于可重复的应用性能测试。更广的随机覆盖、PCM 逐位对比和错误回放见 [auto_verify](auto_verify/README.md)。
 
-```powershell
-node EngineGenerator/validate/compare.mjs sd88me_route/build/existing/snow_verify.exe sd88me_route/build/jit/snow_verify.exe 5
-```
+## 读数
 
-脚本每次启动新进程，顺序执行、每轮交替先后，两路各运行 5 次。传 `-` 禁止 PCM 落盘，但仍复制和检查 PCM。脚本核对渲染帧数和音频时长，并报告每路进程 CPU 占用、墙钟耗时的中位数和范围，以及 Native 减 AsmJit 的百分点差。`cpu_percent = 100 × 进程 CPU 秒数 / 25`，计时包含预设加载、MIDI、渲染（含 0.8 秒预热）和 PCM 内存复制，不含初始化、PCM 检查和写盘。记录 CPU、编译器、固件和待测库 SHA-256；尽可能控制 CPU 频率和后台负载。
+| 字段 | 含义 |
+| --- | --- |
+| elapsed / audio_each | 整场实耗秒数 / 每路渲染音频秒数 |
+| preset_changes / MIDI / peak_keys | 换音次数（不含初始载入）、每路 MIDI 消息数、峰值按键数 |
+| CPU | 100 × 进程 CPU 秒数 ÷ 每路音频秒数，表示相对单核实时预算的开销 |
+| cpu_s | 各进程计时段的内核和用户态 CPU 时间，含命令解析和进程通信开销 |
+| wall_s | 累计载入、MIDI、渲染和 PCM 统计耗时，排除等待另一进程和读写命令 |
+| active / RMS | 至少一个声道非零的帧占比 / 双声道均方根 |
+| Native CPU saving | 100 × (1 − Native CPU 时间 ÷ AsmJit CPU 时间)，负数表示 Native 较慢 |
 
-两路的外设、时序和 DSP 实现不同。这里对比同一输入负载下的性能，不要求 AsmJit 与 Native 的 PCM 哈希或内部指令数相同。**Native PCM 正确性**仍按 [Verify.md](Verify.md) 对照 Native 基线，生成器发布仍做 reference 和候选的逐字节比较。
+任一引擎返回错误、计时无效、出现非有限样本或整段静音会以非零状态退出。非零帧占比相差超过 1 个百分点时提示警告。两路音色加载行为不同，即使 MIDI 输入相同，实际发声工作量仍可能不同。结果适合比较应用开销，无法单独推算 DSP 指令执行效率。短测受 Windows CPU 计时粒度影响，建议在空闲机器上重复长测。
 
-## 本机参考结果
-
-Windows x64、Intel Core i7-13650HX、ClangCL 22.1.4。Native 库及固件命令流的 SHA-256 见 [verify-baseline.json](EngineGenerator/verify/verify-baseline.json)。两路均输出 1,102,500 帧。下表是第二组五轮交替实测：
-
-| 后端 | CPU 占用中位数（范围） | 墙钟中位数（范围） |
-| --- | ---: | ---: |
-| devirus Native | 30.250%（29.875%–30.500%） | 7.675 s（7.642–7.767 s） |
-| AsmJit | 21.500%（21.250%–21.562%） | 5.433 s（5.422–5.457 s） |
-
-Native 高 8.750 个百分点。第一组五轮中 Native 有两次异常慢的结果（63.500%、65.125%），原因未确认；第一组中位数为 Native 29.812%、AsmJit 21.438%。此结果不与旧 16 秒验证负载或 `bench.exe 6 17 -` 数据直接比较。
+生成器的 [snow_verify](Verify.md) 继续负责 Native 发布回归。sd88me_route 内的 bench 仍服务于该路线的指令发现和内部校验。

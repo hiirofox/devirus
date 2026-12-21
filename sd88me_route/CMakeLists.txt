@@ -69,13 +69,3 @@ endif()
 add_executable(bench mintest/bench.cpp)
 target_include_directories(bench PRIVATE "${SRC}" "${CMAKE_CURRENT_SOURCE_DIR}/../mintest")
 target_link_libraries(bench PRIVATE ${engine})
-
-# Only the published devirus library and the AsmJit route participate in verification benchmarks.
-if(ROUTE_MODE MATCHES "^(existing|jit)$")
-    add_executable(snow_verify ../EngineGenerator/verify/verify.c)
-    target_include_directories(snow_verify PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/../mintest")
-    target_link_libraries(snow_verify PRIVATE ${engine})
-    if(ROUTE_MODE STREQUAL "jit")
-        target_compile_definitions(snow_verify PRIVATE SNOW_VERIFY_NO_DIAGNOSTICS)
-    endif()
-endif()

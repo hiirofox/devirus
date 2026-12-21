@@ -2,7 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include "../workload.h"
+#include "../verify/workload.h"
 #ifdef SNOW_TRACK
 extern uint64_t snow_hits[1u << 20];
 extern uint64_t snow_edge_hits[];

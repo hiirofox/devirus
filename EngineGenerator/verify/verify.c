@@ -8,7 +8,7 @@
 #else
 #include <time.h>
 #endif
-#include "../workload.h"
+#include "workload.h"
 
 static double wall_now(void) {
 #ifdef _WIN32
@@ -70,14 +70,10 @@ int main(int argc, char **argv) {
     const double wall_end = wall_now();
     const double cpu_end = cpu_now();
     if (rc != VIRUS_OK) {
-#ifdef SNOW_VERIFY_NO_DIAGNOSTICS
-        fprintf(stderr, "render failed rc=%d\n", rc);
-#else
         VirusDiagnostics diag = {0};
         VirusGetDiagnostics(virus, &diag);
         fprintf(stderr, "render failed rc=%d pc=%06x address=%06x word=%06x\n",
                 rc, diag.pc, diag.address, diag.instruction);
-#endif
     }
     VirusClose(virus);
     if (rc != VIRUS_OK) { free(pcm); return 1; }
