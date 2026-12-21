@@ -117,6 +117,24 @@ observedTargets.push(
 );
 observedTargets.push({ callSite: 0x54be8, target: 0x57d74 });
 
+// Uploaded voice modules end in JMP (R5). The following $000200
+// separates modules and is not the first instruction of the next one.
+for (const [pc, word] of overlayWords) {
+    if (pc >= 0x1900 && pc < 0x1c00 && word === 0x0ae580 &&
+        overlayWords.get(pc + 1) === 0x000200 && overlayWords.has(pc + 2))
+        observedTargets.push({callSite: pc, target: pc + 2});
+}
+
+// Two JMP (R4) dispatchers select adjacent routines, each ending in
+// JMP (R5). Their targets are computed, not stored as absolute pointers.
+for (const [callSite, end] of [[0x59477, 0x594ab], [0x595a0, 0x59614]]) {
+    if (readProgram(callSite) !== 0x0ae480 || readProgram(end) !== 0x0ae580) continue;
+    for (let pc = callSite; pc < end; ++pc) {
+        if (pc === callSite || readProgram(pc) === 0x0ae580)
+            observedTargets.push({callSite, target: pc + 1});
+    }
+}
+
 const observedIndirectJump = decode(readProgram, 0x1690);
 if (observedIndirectJump.mnemonic === 'JMP' &&
     observedIndirectJump.flow === 'indirect-jump' &&
@@ -125,12 +143,17 @@ if (observedIndirectJump.mnemonic === 'JMP' &&
     observedTargets.push({ callSite: 0x1690, target: 0x1692 });
 }
 
+// The ATM program list mixes descriptors with arguments and tagged words.
+// Only follow descriptors with the callback layout checked below.
+const atmDescriptors = new Set(memory.X.slice(0x5f027, 0x5f04f));
 for (let desc = 0x40001; desc < 0x5fffd; desc++) {
     const f0 = memory.X[desc];
     const f1 = memory.X[desc + 1];
     const f2 = memory.X[desc + 2];
     if (f0 >= 0x40000 && f0 < 0x60000 && f0 === f2 && f1 >= 0x40000 && f1 < desc && desc - f1 <= 32 && readProgram(desc - 1) === 0x00000c) {
         if (f0 === desc + 6 && desc >= 0x58e00 && desc < 0x59700) observedTargets.push({callSite: 0x54c12, target: f0});
+        if (f0 === desc + 6 && atmDescriptors.has(desc))
+            observedTargets.push({callSite: 0x0e89, tableWord: desc, target: f0});
         const k1 = `54be2:${f1}`;
         if (!seenTargets.has(k1)) { seenTargets.add(k1); observedTargets.push({ callSite: 0x54be2, target: f1 }); }
     }
@@ -170,7 +193,17 @@ for (let a = 0x564d3; a <= 0x56640; a++) {
 const mutableJumps = new Map([[0x293, [0x4f1c1, 0x4f1c2].map(pc => decode(readProgram, pc))
     .filter(i => i.mnemonic === 'JMP' && i.operation === 'jump' && i.length === 1)
     .map(({ opcode, target }) => ({ opcode, target }))]]);
+// MOVEM pairs at $687..$6e5 copy opcodes from the table at $6fe..$706.
+// Both voice paths receive the same selection, including JSR $6ef.
+const voiceWords = [0x6fe, 0x6ff, 0x700, 0x701, 0x702].map(readProgram);
 const patchWords = new Map([
+    // Voice setup rewrites these single-word instructions on preset changes.
+    [0x471, [0x0e5532]], [0x472, [0x0c04bc]], [0x48c, [0x0ed4e4]],
+    [0x492, voiceWords], [0x4e4, voiceWords],
+    [0x4cc, [readProgram(0x703), readProgram(0x704)]],
+    [0x4d9, [readProgram(0x705), readProgram(0x706)]],
+    [0x4a0, [0x0c052b]],
+    [0x4a1, [0x0c053f]], [0x507, [0]],
     [0x4f829, [0]], [0x4f839, [0x4dd058]], [0x4f861, [0]], [0x4f875, [0x14e178]], 
     [0x500ad, [0x565a00,0x5e5a00]], [0x500b1, [0,0x5e5a00]], [0x500b5, [0x565a00,0x5e5a00]], [0x500ba, [0x565a00,0x5e5a00]], [0x4fa28, [0]], [0x4fa4d, [0]], [0x478, [0]], [0x481, [0]], [0x488, [readProgram(0x661), readProgram(0x663)]],
     [0x498, [0]], [0x4a3, [readProgram(0x4f923)]], [0x4a9, [readProgram(0x4f926)]],
@@ -178,14 +211,14 @@ const patchWords = new Map([
 ]);
 const patches = new Map();
 for (const [pc, words] of patchWords) {
-    const variants = words.map(word => {
+    const variants = [...new Set(words)].filter(word => word !== readProgram(pc)).map(word => {
         const i = decode(addr => addr === pc ? word : readProgram(addr), pc);
         if (!i.operation || i.length !== 1) throw Error(`Invalid patch at ${hex(pc)}`);
-        const successors = i.flow === 'jump' ? [i.target] : i.flow === 'call' ? [i.target, pc + 1] : [pc + 1];
+        const successors = i.flow === 'jump' ? [i.target] : i.flow === 'next' ? [pc + 1] : [i.target, pc + 1];
         for (const target of successors) observedTargets.push({ callSite: pc, target });
         return { ...i, successors, patch: true };
     });
-    patches.set(pc, variants);
+    if (variants.length) patches.set(pc, variants);
 }
 const main = analyze(readProgram, manifest.entry, interruptVectors, observedTargets, mutableJumps);
 for (const i of main.instructions) if (patches.has(i.pc)) {

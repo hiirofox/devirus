@@ -1,5 +1,11 @@
 # dynamic_debug
 
+## 崩溃回归
+
+配置 CMake 时会将本地 `err_report/` 下以 `B <帧数> -9` 和 `END 1` 结束的 DSP 错误录制加入 CTest。构建后在仓库根目录运行 `ctest --test-dir dynamic_debug/build -j 8 --output-on-failure`。单条可用 `dynamic_debug/build/dynamic_debug.exe --regression <录制.events.txt>`。该模式要求之前的返回码保持一致，原先失败的最后一个音频块必须成功，随后必须读到原始失败结束标记。普通 `--replay` 仍严格比较所有返回码。测试不检查音色或波形一致性。
+
+完整 512 字节单音色切换会恢复该实例启动预热后的 DSP 快照，清空旧声部、效果尾音和排队的 MIDI。新音符应在切换后发送。VSP1 参数修改不触发恢复。
+
 Windows 上的交互式 DSP 调试工具。复用 `mintest/test.c` 的键盘、换预设和音频播放代码，但直接编译现有生成的 C 和 runtime，不链接发布的 `virus_abi.lib`。插桩只作用于本次调试构建，不改生成目录或发布库，也不会修复或中止于发现的动态指令字不匹配。
 
 在仓库根目录的 VS x64 Developer PowerShell 中执行（需要 Node、Ninja 和 ClangCL，先生成 `engine/`）：

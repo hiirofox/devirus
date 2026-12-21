@@ -79,7 +79,8 @@ static int parse_args(long *values, unsigned count) {
     return !strtok(NULL, " \t\r\n");
 }
 
-static int replay(FILE *input) {
+static int replay(FILE *input, int regression) {
+    int recovered = 0;
     char line[128];
     long args[4];
     if (!fgets(line, sizeof line, input) || !strchr(line, '\n')) {
@@ -103,10 +104,17 @@ static int replay(FILE *input) {
         if (!strchr(line, '\n')) break;
         kind = strtok(line, " \t\r\n");
         if (!kind) continue;
+        if (recovered && strcmp(kind, "END")) break;
         int rc;
         long expected;
         int render = 0;
         if (!strcmp(kind, "END") && parse_args(args, 1) && args[0] >= 0 && args[0] <= 2) {
+            if (regression) {
+                if (!recovered || args[0] != 1) break;
+                fprintf(stderr, "regression passed: frames=%" PRIu64 "\n", audio_frame);
+                result = 0;
+                break;
+            }
             const char *end_reason = args[0] == 2 ? "recorded audio-device failure (not replayed)" :
                 args[0] == 1 ? "recorded session failure" : "normal stop";
             fprintf(stderr, "replay complete: frames=%" PRIu64 " (%s)\n", audio_frame, end_reason);
@@ -126,6 +134,10 @@ static int replay(FILE *input) {
             rc = debug_block(v, left, right, (uint32_t)args[0]);
             expected = args[1];
         } else break;
+        if (regression && render && expected == VIRUS_ERR_DSP && rc == VIRUS_OK) {
+            recovered = 1;
+            continue;
+        }
         if (rc != expected) {
             fprintf(stderr, "replay diverged: line=%u seq=%" PRIu64 " recorded_rc=%ld actual_rc=%d\n",
                     line_number, sequence, expected, rc);
@@ -180,16 +192,16 @@ static int open_default_recording(void) {
 }
 
 int main(int argc, char **argv) {
-    if (argc == 3 && !strcmp(argv[1], "--replay")) {
+    if (argc == 3 && (!strcmp(argv[1], "--replay") || !strcmp(argv[1], "--regression"))) {
         FILE *input = fopen(argv[2], "rb");
         if (!input) { perror(argv[2]); return 2; }
-        const int result = replay(input);
+        const int result = replay(input, !strcmp(argv[1], "--regression"));
         fclose(input);
         SnowDebugSummary();
         return result;
     }
     if (argc != 1 && (argc != 3 || strcmp(argv[1], "--record"))) {
-        fprintf(stderr, "Usage: %s [--record events.txt | --replay events.txt]\n", argv[0]);
+        fprintf(stderr, "Usage: %s [--record events.txt | --replay events.txt | --regression events.txt]\n", argv[0]);
         return 2;
     }
     if (argc == 1) {

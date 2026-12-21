@@ -70,7 +70,10 @@ int VirusSetOutputSource(VirusInstance *instance, uint32_t source);
 
 /* Parameter snapshot using the firmware's HDI08 parameter protocol.
  * LoadParams applies a VSP1 snapshot, SaveParams writes one, and ChangeParam
- * edits one 7-bit parameter value. A NULL output queries the required size. */
+ * edits one 7-bit parameter value. A NULL output queries the required size.
+ * Loading a 512-byte firmware single (version 8 or 9) restores the warmed
+ * DSP first, discarding active voices, effect tails and queued MIDI. Send
+ * new notes after the load. VSP1 edits do not reset the DSP. */
 int VirusLoadParams(VirusInstance *instance, const uint8_t *data, size_t size);
 int VirusSaveParams(VirusInstance *instance, uint8_t *output, size_t *size);
 int VirusChangeParam(VirusInstance *instance, uint8_t page, uint8_t part, uint8_t number, uint8_t value);

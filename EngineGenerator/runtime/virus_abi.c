@@ -52,7 +52,42 @@ struct VirusInstance {
 
     VirusParams *params;
     VirusDiagnostics diagnostics;
+    struct BootImage *boot_image;
 };
+
+/* A full single replaces the DSP program state. Reusing a fragmented
+ * firmware heap can make the allocator walk past its free list at $53add
+ * and hand a program address to the DMA clear routine. Keep the warmed
+ * state per instance so switching singles never boots or allocates on
+ * the audio thread. All pointers remain owned by the live instance. */
+struct BootImage {
+    VirusInstance core;
+    uint32_t words[];
+};
+
+static void transfer_banks(VirusInstance *v, int restore) {
+    SnowAotMemory banks[] = {v->state.p_memory, v->state.memory[0],
+        v->state.memory[1], v->state.memory[2], v->state.extra_x_memory};
+    uint32_t *p = v->boot_image->words;
+    for (size_t i = 0; i < sizeof banks / sizeof banks[0]; ++i) {
+        size_t bytes = banks[i].count * sizeof(*p);
+        if (restore) memcpy(banks[i].words, p, bytes);
+        else memcpy(p, banks[i].words, bytes);
+        p += banks[i].count;
+    }
+}
+
+static void restore_single(VirusInstance *v) {
+    VirusDiagnostics diagnostics = v->diagnostics;
+    uint32_t source = v->output_source;
+    *v = v->boot_image->core;
+    transfer_banks(v, 1);
+    v->diagnostics = diagnostics;
+    v->output_source = source;
+    /* Ring storage is reused and no longer contains the boot samples. */
+    v->output_read = v->output_write;
+    v->input_read = v->input_write;
+}
 
 static uint32_t dsp_clock_from_pctl(uint32_t pctl) {
     if (!pctl) return 131000000u;
@@ -221,6 +256,7 @@ static int load_stream(VirusInstance *instance, uint32_t *entry_out) {
 
 static void destroy_instance(VirusInstance *instance) {
     if (!instance) return;
+    free(instance->boot_image);
     VirusParamsDestroy(instance->params);
     free(instance->p_words);
     free(instance->x_words);
@@ -315,6 +351,15 @@ VirusInstance *VirusInit(const VirusConfig *config) {
         remaining -= frames;
     }
     instance->booted = 1;
+    size_t words = state->p_memory.count + state->memory[0].count +
+        state->memory[1].count + state->memory[2].count + state->extra_x_memory.count;
+    instance->boot_image = malloc(sizeof(struct BootImage) + words * sizeof(uint32_t));
+    if (!instance->boot_image) {
+        destroy_instance(instance);
+        return NULL;
+    }
+    instance->boot_image->core = *instance;
+    transfer_banks(instance, 0);
     return instance;
 }
 
@@ -378,6 +423,8 @@ int VirusProcessMidi(VirusInstance *instance, const uint8_t *bytes, uint32_t cou
 
 int VirusLoadParams(VirusInstance *instance, const uint8_t *data, size_t size) {
     if (!instance || !instance->params) return VIRUS_ERR_ARGUMENT;
+    if (data && size == 512 && (data[0] == 8 || data[0] == 9))
+        restore_single(instance);
     int result = LoadParams(instance->params, data, size);
     return result == VIRUS_PARAMS_OK ? VIRUS_OK :
         result == VIRUS_PARAMS_FORMAT ? VIRUS_ERR_PARAMS_FORMAT : VIRUS_ERR_PARAMS_TRANSPORT;
