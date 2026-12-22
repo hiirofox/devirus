@@ -1,4 +1,18 @@
 #include "snow_aot.h"
+#ifdef SNOW_DEBUG_TRACE
+extern void SnowTraceStore(uint32_t writer, uint32_t address, uint32_t old, uint32_t value);
+extern void SnowDebugMismatch(uint32_t pc, uint32_t actual, uint32_t compiled,
+                       const char *path, const SnowAotState *s);
+static inline void trace_store(uint32_t writer, uint32_t space, uint32_t addr, uint32_t *ptr, uint32_t val) {
+    if ((space == 2 || addr >= 0x20000u) && *ptr != val)
+        SnowTraceStore(writer, addr, *ptr, val);
+    *ptr = val;
+}
+#define STORE trace_store
+#else
+#define STORE(writer, space, addr, ptr, val) (*(ptr) = (val))
+#endif
+
 uint32_t SnowEaAddress(SnowAotState *state, uint32_t ea, uint32_t *next_rn_out);
 int SnowMemoryEa(SnowAotState *state, uint32_t ea, uint32_t space, uint32_t write, uint32_t reg);
 static uint64_t scaled_accumulator(SnowAotState *state, uint32_t acc_index);
@@ -221,32 +235,19 @@ uint32_t *SnowDataEaCell(SnowAotState *state, uint32_t ea, uint32_t space, uint3
     return data_cell(state, space, SnowEaAddress(state, ea, next_rn));
 }
 
-int SnowDmaFillYToX(SnowAotState *state, uint32_t source, uint32_t destination, uint32_t count) {
-    if (destination >= 0x100000 || count > 0x100000 - destination) return 0;
-    if (!state->verify_program_words && destination + count > 0x020000) return 0;
-    uint32_t *word = data_cell(state, 1, source);
-    if (!word) return 0;
-    for (uint32_t i = 0; i < count; ++i) {
-        if (!data_cell(state, 0, destination + i)) return 0;
-    }
-    uint32_t value = *word & WORD_MASK;
-    for (uint32_t i = 0; i < count; ++i) *data_cell(state, 0, destination + i) = value;
-    return 1;
-}
-
 int SnowDmaCopy(SnowAotState *state, uint32_t src_space, uint32_t src, uint32_t dst_space,
                 uint32_t dst, uint32_t count, uint32_t mode) {
     if (src_space > 2 || dst_space > 2 || !count) return 0;
-    if (dst_space == 2 && state->verify_program_words) return 0;
-    uint32_t limit = src > dst ? src : dst;
-    if (limit >= 0x100000 || count > 0x100000 - limit) return 0;
+    if (mode > 2 || src >= 0x100000 || dst >= 0x100000 ||
+        (mode != 0 && count > 0x100000 - src) ||
+        (mode != 2 && count > 0x100000 - dst)) return 0;
     for (uint32_t i = 0; i < count; ++i) {
         uint32_t s = mode == 0 ? src : src + i;
         uint32_t d = mode == 2 ? dst : dst + i;
         uint32_t *sp = data_cell(state, src_space, s);
         uint32_t *dp = data_cell(state, dst_space, d);
         if (!sp || !dp) return 0;
-        *dp = *sp & WORD_MASK;
+        STORE(UINT32_MAX, dst_space, d, dp, *sp & WORD_MASK);
     }
     return 1;
 }
@@ -257,13 +258,21 @@ uint32_t SnowProgramWord(SnowAotState *state, uint32_t address) {
 }
 
 int SnowCodeWriteProtected(SnowAotState *state, uint32_t address) {
-    return address == UINT32_MAX || !state->verify_program_words;
+    return address == UINT32_MAX || state->protect_code_writes;
 }
 
 int SnowVerifyInstruction(SnowAotState *state, uint32_t address, uint32_t opcode, uint32_t extension) {
-    if (!state->verify_program_words) return 1;
-    return SnowProgramWord(state, address) == opcode &&
-        (extension == UINT32_MAX || SnowProgramWord(state, address + 1) == extension);
+    uint32_t actual = SnowProgramWord(state, address);
+    if (actual == opcode) {
+        if (extension == UINT32_MAX) return 1;
+        actual = SnowProgramWord(state, ++address);
+        if (actual == extension) return 1;
+        opcode = extension;
+    }
+#ifdef SNOW_DEBUG_TRACE
+    SnowDebugMismatch(address, actual, opcode, "fetch", state);
+#endif
+    return 0;
 }
 
 int SnowModifierMemory(SnowAotState *state, uint32_t address, uint32_t space,
@@ -271,7 +280,7 @@ int SnowModifierMemory(SnowAotState *state, uint32_t address, uint32_t space,
     uint32_t *cell = data_cell(state, space, address);
     if (!cell) return SNOW_AOT_UNMAPPED;
     uint32_t ctrl = reg >= 32 ? reg - 32 : reg;
-    if (write) *cell = SnowControlRead(state, ctrl);
+    if (write) STORE(state->pc, space, address, cell, SnowControlRead(state, ctrl));
     else SnowControlWrite(state, ctrl, *cell);
     return SNOW_AOT_BUDGET;
 }
@@ -289,7 +298,7 @@ int SnowStoreAccumulator(SnowAotState *state, uint32_t address,
         result = shifted & 0x80000000 ? 0x800000 : 0x7fffff;
         state->sr |= 0x40;
     }
-    *cell = result;
+    STORE(state->pc, space, address, cell, result);
     return SNOW_AOT_BUDGET;
 }
 
@@ -349,7 +358,7 @@ int SnowStoreDisplacedWord(SnowAotState *state, uint32_t address,
     } else {
         return SNOW_AOT_UNSUPPORTED;
     }
-    *cell = value;
+    STORE(state->pc, space, address, cell, value);
     return SNOW_AOT_BUDGET;
 }
 
@@ -540,7 +549,7 @@ int SnowMemoryAbs(SnowAotState *state, uint32_t address, uint32_t space, uint32_
         } else {
             return SNOW_AOT_UNSUPPORTED;
         }
-        *cell = value;
+        STORE(state->pc, space, address, cell, value);
     } else {
         uint32_t value = *cell & WORD_MASK;
         if (reg >= 32 && reg < 64) {

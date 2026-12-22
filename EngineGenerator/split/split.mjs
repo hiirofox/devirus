@@ -306,8 +306,7 @@ for (const [i, m] of blocks.entries()) {
 }
 const fnStart = source.indexOf('static inline int SnowAotRunWriteBlocked', guard);
 if (fnStart <= guard || fnStart >= run) throw Error('Unexpected write guard');
-// The fixed-firmware ABI keeps verify_program_words set for DMA semantics.
-// Consequently the generated write guard only rejects an invalid address.
+// Deployment omits the optional write breakpoint.
 const blocked = useBlocks
     ? 'static inline int SnowAotRunWriteBlocked(SnowAotState *state, uint32_t address) {\n' +
         '    (void)state;\n    return address == UINT32_MAX;\n}\n'

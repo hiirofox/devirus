@@ -93,7 +93,11 @@ static int replay(FILE *input, int regression) {
         fprintf(stderr, "unsupported replay header\n");
         return 2;
     }
-    const VirusConfig cfg = {VIRUS_ABI_VERSION, 44100, BLOCK_FRAMES, 0, NULL};
+    uint32_t flags = 0;
+#ifdef VIRUS_FLAG_RAW_SINGLE
+    if (getenv("SNOW_RAW_SINGLE") && !strcmp(getenv("SNOW_RAW_SINGLE"), "1")) flags = VIRUS_FLAG_RAW_SINGLE;
+#endif
+    const VirusConfig cfg = {VIRUS_ABI_VERSION, 44100, BLOCK_FRAMES, flags, NULL};
     VirusInstance *v = VirusInit(&cfg);
     if (!v) { fprintf(stderr, "replay: VirusInit failed\n"); return 1; }
     float left[BLOCK_FRAMES], right[BLOCK_FRAMES];

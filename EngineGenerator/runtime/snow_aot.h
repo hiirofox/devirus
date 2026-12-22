@@ -32,7 +32,7 @@ typedef struct SnowAotState {
     SnowAotMemory p_memory;
     uint32_t extra_x_base;
     SnowAotMemory extra_x_memory;
-    uint32_t verify_program_words;
+    uint32_t protect_code_writes;
     /* Optional peripheral window for dynamic effective-address accesses into
      * the DSP peripheral space (0xFFFF80..0xFFFFFF). */
     int (*peripheral_read)(struct SnowAotState *state, uint32_t address, uint32_t *value);
@@ -40,6 +40,8 @@ typedef struct SnowAotState {
     void *peripheral_context;
     uint32_t rep_cycles_left;
 } SnowAotState;
+
+uint32_t SnowProgramWord(SnowAotState *state, uint32_t address);
 
 enum {
     SNOW_AOT_BUDGET = 0,
@@ -53,7 +55,9 @@ enum {
     SNOW_AOT_ESAI_WAIT = 8,
     SNOW_AOT_INTERRUPT_PENDING = 9,
     SNOW_AOT_MMIO_READ = 10,
-    SNOW_AOT_MMIO_EA = 11
+    SNOW_AOT_MMIO_EA = 11,
+    SNOW_AOT_DEBUG_TRAP = 12,
+    SNOW_AOT_CODE_CHANGED = 13
 };
 
 /* Diagnostic entry. Initialize state before calling, with pc set to a compiled

@@ -1,14 +1,37 @@
 # dynamic_debug
 
+## 快速构建
+
+在仓库根目录打开普通 PowerShell。需要 VS 2022 x64 C++ 工具链、Windows SDK、ClangCL、CMake、Ninja 和 Node.js。构建脚本默认从当前源码生成 `build/gen` 中的 reference 引擎，逐指令校验程序字，并记录 DMA 和部分 CPU 存储的最近写入者。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File dynamic_debug/build.ps1 -Test
+.\dynamic_debug\build\dynamic_debug.exe
+```
+
+脚本自动加载 VS 环境，默认以 16 路并行编译，调试引擎使用 `-O1`。省略 `-Test` 仅构建。运行生成的程序才会开始录制。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File dynamic_debug/build.ps1 -Jobs 8 -Engine auto_verify/build/gen -WatchPcs "471,507,56bb3"
+```
+
+`-Engine` 相对当前工作目录解析，目录应包含 `sources.cmake`、`cfg.json` 和拆分后的 C 源码。省略 `-Engine` 或 `-WatchPcs` 会恢复对应默认值。`analyze.mjs` 优先读取 `build/gen`，不存在时回退到根目录 `engine/`。自选引擎需同步设置环境变量 `SNOW_ENGINE`。
+
+## 切换音色与原始重放
+
+默认在完整 Single 数据包之前插入通道 1 的 CC120，切断旧声部。这个主控策略会改变 PCM，不恢复启动快照。设置 `$env:SNOW_RAW_SINGLE="1"` 可在重放旧录制时仅发送原始数据包，对应 ABI 的 `VIRUS_FLAG_RAW_SINGLE`。恢复默认可执行 `Remove-Item Env:SNOW_RAW_SINGLE`。`DEBUG_TRAP` 表示 DSP 执行 DEBUG 或条件成立的 DEBUGcc，`CODE_CHANGED` 表示取指校验失败。部署版省去逐条校验，只有生成时收录的动态代码变体支持分派。
+
 ## 崩溃回归
 
 配置 CMake 时会将本地 `err_report/` 下以 `B <帧数> -9` 和 `END 1` 结束的 DSP 错误录制加入 CTest。构建后在仓库根目录运行 `ctest --test-dir dynamic_debug/build -j 8 --output-on-failure`。单条可用 `dynamic_debug/build/dynamic_debug.exe --regression <录制.events.txt>`。该模式要求之前的返回码保持一致，原先失败的最后一个音频块必须成功，随后必须读到原始失败结束标记。普通 `--replay` 仍严格比较所有返回码。测试不检查音色或波形一致性。
 
-完整 512 字节单音色切换会恢复该实例启动预热后的 DSP 快照，清空旧声部、效果尾音和排队的 MIDI。新音符应在切换后发送。VSP1 参数修改不触发恢复。
+切换音色是否恢复启动快照取决于选用引擎的 `VirusLoadParams`。连续运行时，复现错误需要保留切换前的完整输入历史。
 
 Windows 上的交互式 DSP 调试工具。复用 `mintest/test.c` 的键盘、换预设和音频播放代码，但直接编译现有生成的 C 和 runtime，不链接发布的 `virus_abi.lib`。插桩只作用于本次调试构建，不改生成目录或发布库，也不会修复或中止于发现的动态指令字不匹配。
 
-在仓库根目录的 VS x64 Developer PowerShell 中执行（需要 Node、Ninja 和 ClangCL，先生成 `engine/`）：
+## 手动构建与指定录制文件
+
+在仓库根目录的 VS x64 Developer PowerShell 中执行：
 
 ```powershell
 $clang = 'D:/Program Files/LLVM/bin/clang-cl.exe'
@@ -31,11 +54,11 @@ $replayStamp = Get-Date -Format 'yyyyMMdd-HHmmss-fff'
 & "$build/dynamic_debug.exe" --replay $events 2> "$report/$stamp.replay-$replayStamp.log"
 ```
 
-回放退出码：`0` 正常结束，`1` 返回码分歧或会话失败，`2` 输入文件无效或不完整，`3` 复现了录制中的 DSP 渲染错误，`4` 录制因声卡错误结束（无声卡回放不复现该错误）。CTest 只回放随附的正常会话。共享问题时请保留事件文件和日志，并注明生成引擎/固件版本。双击 `build/dynamic_debug.exe`（或无参数运行）会自动开始录制，并在相对 exe 的 `../err_report/` 下创建同名配对的 `<时间戳>-<进程号>.events.txt` 和 `<时间戳>-<进程号>.session.log`。不受当前工作目录影响，也不需要手动重定向。若传 `--record` 指定文件，则日志仍由调用方用 `2>` 保存。
+回放退出码：`0` 正常结束，`1` 返回码分歧或会话失败，`2` 输入文件无效或不完整，`3` 复现了录制中的 DSP 渲染错误，`4` 录制因声卡错误结束（无声卡回放不复现该错误）。CTest 同时回放正常会话和符合条件的崩溃录制。共享问题时请保留事件文件和日志，并注明生成引擎/固件版本。双击 `build/dynamic_debug.exe`（或无参数运行）会自动开始录制，并在相对 exe 的 `../err_report/` 下创建同名配对的 `<时间戳>-<进程号>.events.txt` 和 `<时间戳>-<进程号>.session.log`。不受当前工作目录影响，也不需要手动重定向。若传 `--record` 指定文件，则日志仍由调用方用 `2>` 保存。
 
 日志按操作编号和已输出帧数关联事件：
 
-- `[p-word]`：探针入口的真实 P 字不在生成器已知版本中。相同 PC/字的后续命中会计入摘要，不刷屏。默认关注 `471,472,48c,492,4a0,4a1,507`；可用 `-DSNOW_WATCH_PCS=471,507,5fdc8` 覆盖。探针计数是入口观测，不是退休指令数；图内无单独标签的指令不保证被采到。它不会改用观测到的指令版本。
+- `[p-word]`：探针入口的真实 P 字不在生成器已知版本中。相同 PC/字的后续命中会计入摘要，不刷屏。默认关注 `471,472,48c,492,4a0,4a1,4cc,4d9,4e4,507`；可用 `-DSNOW_WATCH_PCS=471,507,5fdc8` 覆盖。探针计数是入口观测，不是退休指令数；图内无单独标签的指令不保证被采到。它不会改用观测到的指令版本。
 - `[p-write]`：监视地址的最近一次、已成功改变 P 字的 `MOVEM`，记录 writer PC、目标、旧字、新字和 AOT 切片编号。只监控生成代码中的显式 `MOVEM`，不覆盖 DMA 或外部 X/Y 别名写；没有此记录不代表 P 未被改写。
 - `[boot]` / `[abi]` / `[dsp-stop]`：区分 `SnowBootRun` 错误和音频指令预算超限；输出 PC、实际 P 首字/后续字、SR/OMR、事件目标和原始 scratch 值。`ffffffff` 表示 P 字未映射；scratch 不一定来自本次失败。
 - `[agu]`、`[stack]`、`[bus]`：保存全部 R/N/M、硬件栈、循环和外围状态；`[slice]` 给出最近 64 次底层 `SnowAotRun` 调用的起止 PC、预算和未归并状态。它是执行切片记录，不是逐指令分支记录，不能单凭起止 PC 推断最后一条跳转指令。
@@ -54,7 +77,7 @@ node dynamic_debug/analyze.mjs
 node dynamic_debug/analyze.mjs dynamic_debug/err_report/20261218-221426-331-24148.events.txt --address=53e9c --bad=000005
 ```
 
-脚本只对 `engine/` 的临时副本插桩，重新编译并无声卡重放一次。摘要（Markdown 和 JSON）、编译日志和重放日志带时间戳保存在 `dynamic_debug/err_report_analyze/`，临时引擎和构建在结束后删除。按物理指针捕获生成代码和 runtime 中启用的存储探针（包括 DMA 的逐字复制）；切片边界还会记录没有匹配到具体存储点的变化（`boundary-only`）。后者不指认 writer。`--bad` 默认取原故障 PC，分析数据错误时请按实际坏值传入。
+脚本只对所选引擎的临时副本插桩，重新编译并无声卡重放一次。摘要（Markdown 和 JSON）、编译日志和重放日志带时间戳保存在 `dynamic_debug/err_report_analyze/`，临时引擎和构建在结束后删除。按物理指针捕获生成代码和 runtime 中启用的存储探针（包括 DMA 的逐字复制）；切片边界还会记录没有匹配到具体存储点的变化（`boundary-only`）。后者不指认 writer。`--bad` 默认取原故障 PC，分析数据错误时请按实际坏值传入。
 
 ### 从上一轮继续追溯
 

@@ -21,6 +21,16 @@ static struct {
 } writes[word_size];
 static unsigned write_count;
 
+// Keep the latest shared-bank writer even for large DMA transfers.
+static struct { uint32_t writer, old, value, valid; } last_store[0x100000];
+void SnowTraceStore(uint32_t writer, uint32_t address, uint32_t old, uint32_t value) {
+    if (address >= 0x100000) return;
+    last_store[address].writer = writer;
+    last_store[address].old = old;
+    last_store[address].value = value;
+    last_store[address].valid = 1;
+}
+
 void SnowDebugProgramWrite(uint32_t writer, uint32_t target, uint32_t old, uint32_t value) {
     unsigned i = 0;
     while (i < write_count && writes[i].target != target) ++i;
@@ -46,7 +56,7 @@ static void print_write(unsigned i) {
 static const char *status_name(int status) {
     static const char *const names[] = {
         "BUDGET", "UNSUPPORTED", "UNMAPPED", "MMIO", "RESET", "MMIO_BIT",
-        "MMIO_BRANCH", "INTERRUPT_CHECK", "ESAI_WAIT", "INTERRUPT_PENDING", "MMIO_READ", "MMIO_EA"
+        "MMIO_BRANCH", "INTERRUPT_CHECK", "ESAI_WAIT", "INTERRUPT_PENDING", "MMIO_READ", "MMIO_EA", "DEBUG_TRAP", "CODE_CHANGED"
     };
     return (unsigned)status < sizeof names / sizeof *names ? names[status] : "UNKNOWN";
 }
@@ -72,6 +82,10 @@ int SnowDebugAotRun(SnowAotState *s, uint32_t budget) {
 void SnowDebugMismatch(uint32_t pc, uint32_t actual, uint32_t compiled,
                        const char *path, const SnowAotState *s) {
     ++mismatches;
+    if (pc < 0x100000 && last_store[pc].valid && last_store[pc].value == actual)
+        fprintf(stderr, "[store] source=%s writer=%06x target=%06x old=%06x new=%06x\n",
+            last_store[pc].writer == UINT32_MAX ? "DMA" : "CPU",
+            last_store[pc].writer, pc, last_store[pc].old, actual);
     for (unsigned i = 0; i < word_count; ++i) {
         if (words[i].pc == pc && words[i].actual == actual) {
             ++words[i].count;

@@ -9,6 +9,8 @@ extern "C" {
 #endif
 
 #define VIRUS_ABI_VERSION 1u
+/* Omit host All Sound Off before full single dumps. */
+#define VIRUS_FLAG_RAW_SINGLE 1u
 
 typedef struct VirusInstance VirusInstance;
 typedef struct VirusConfig {

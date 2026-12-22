@@ -9,6 +9,7 @@ static const uint8_t magic[HEADER] = {'V', 'S', 'P', '1'};
 struct VirusParams {
     VirusParamsSubmit submit;
     void *context;
+    int raw_single;
     uint8_t values[SLOTS];
 };
 
@@ -23,6 +24,10 @@ static void message(uint32_t *words, uint8_t page, uint8_t part, uint8_t number,
     words[1] = ((uint32_t)part << 16) | ((uint32_t)number << 8) | value;
 }
 
+void VirusParamsSetRawSingle(VirusParams *params, int raw) {
+    params->raw_single = raw;
+}
+
 int VirusParamsCreate(VirusParams **out, VirusParamsSubmit submit, void *context) {
     if (!out) return VIRUS_PARAMS_ARGUMENT;
     *out = NULL;
@@ -31,6 +36,7 @@ int VirusParamsCreate(VirusParams **out, VirusParamsSubmit submit, void *context
     if (!params) return VIRUS_PARAMS_MEMORY;
     params->submit = submit;
     params->context = context;
+    params->raw_single = 0;
     memset(params->values, EMPTY, sizeof(params->values));
     *out = params;
     return VIRUS_PARAMS_OK;
@@ -77,9 +83,11 @@ int SaveParams(const VirusParams *params, uint8_t *output, size_t *size) {
 int LoadParams(VirusParams *params, const uint8_t *data, size_t size) {
     if (!params || !data) return VIRUS_PARAMS_ARGUMENT;
     if (size == 512 && (data[0] == 8 || data[0] == 9)) {
-        uint32_t words[173] = {0xf47555, 0x104000};
-        for (size_t i = 0; i < size; i++) words[2 + i / 3] |= (uint32_t)data[i] << (16 - 8 * (i % 3));
-        if (params->submit(params->context, words, 173)) return VIRUS_PARAMS_TRANSPORT;
+        // Queue channel 1 All Sound Off and single dump atomically.
+        uint32_t words[176] = {0xb0ffff, 0x78ffff, 0x00ffff, 0xf47555, 0x104000};
+        const unsigned skip = params->raw_single ? 3 : 0;
+        for (size_t i = 0; i < size; i++) words[5 + i / 3] |= (uint32_t)data[i] << (16 - 8 * (i % 3));
+        if (params->submit(params->context, words + skip, 176 - skip)) return VIRUS_PARAMS_TRANSPORT;
         memset(params->values, EMPTY, sizeof(params->values));
         return VIRUS_PARAMS_OK;
     }

@@ -757,16 +757,6 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
         if (i.operation === 'memory') {
             const { space, address, access } = i.memory;
             if (i.accumulatorStore) {
-                const dataWords = new Set(cfg.instructions
-                    .filter(instr => instr.mnemonic === 'UNKNOWN' || instr.mnemonic === 'dc' ||
-                        (!instr.operation && instr.length === 0))
-                    .map(instr => instr.pc));
-                const protectedWords = [...new Set([...labels, ...cfg.extensionWords])]
-                    .filter(pc => pc >= SNOW_EXTERNAL_BASE && !dataWords.has(pc));
-                if (protectedWords.includes(address)) {
-                    lines.push(`    goto unsupported;`, `}`);
-                    return 1;
-                }
                 lines.push(
                     `    int st_${id} = SnowStoreAccumulator(state, ${address}u, ${space === 'Y' ? 1 : 0}, ${i.registerCode & 1});`,
                     `    if (st_${id} != 0) return st_${id};`
@@ -1122,7 +1112,7 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
         if (i.patches) {
             lines.push(`pc${id}: {`, `    state->pc = ${id};`, `    switch (SnowProgramWord(state, ${id}u)) {`,
                 ...[i, ...i.patches].map(v => `    case ${v.opcode}u: goto pc${id}_${v.opcode};`),
-                `    case UINT32_MAX: goto pc${id}_${i.opcode};`, '    default: goto unsupported;', '    }', '}');
+                `    case UINT32_MAX: return SNOW_AOT_UNMAPPED;`, '    default: goto unsupported;', '    }', '}');
         }
         lines.push(i.patches || i.patch ? `pc${id}_${i.opcode}: {` : `pc${id}: {`, `    state->pc = ${id};`);
         if (cfg.conflicts.length || !i.operation) {
@@ -1150,8 +1140,9 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
                 '    default: goto unsupported;', '    }', '}');
             continue;
         }
-        if (verify && id >= SNOW_EXTERNAL_BASE) {
-            lines.push(`    if (!SnowVerifyInstruction(state, ${id}u, ${i.opcode}u, ${i.extension === undefined ? 'UINT32_MAX' : `${i.extension}u`})) goto unsupported;`);
+        // Mutable jumps validate their current opcode in the dispatch switch.
+        if (verify && i.operation !== 'mutable-jump') {
+            lines.push(`    if (!SnowVerifyInstruction(state, ${id}u, ${i.opcode}u, ${i.extension === undefined ? 'UINT32_MAX' : `${i.extension}u`})) return SNOW_AOT_CODE_CHANGED;`);
         }
 
         if (i.operation === 'indirect') {
@@ -1349,8 +1340,8 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
                 lines.push(`    if (!SnowTryRepMemoryEa(state, ${op.ea}u, ${op.space === 'Y' ? 1 : 0}u, ${op.write ? 1 : 0}u, ${op.registerCode}u, rep_limit_${id})) {`);
             }
             lines.push(`    for (uint32_t rep_${id} = 0; rep_${id} < rep_limit_${id}; ++rep_${id}) {`);
-            if (verify && i.repBody.pc >= SNOW_EXTERNAL_BASE) {
-                lines.push(`        if (!SnowVerifyInstruction(state, ${i.repBody.pc}u, ${i.repBody.opcode}u, ${i.repBody.extension === undefined ? 'UINT32_MAX' : `${i.repBody.extension}u`})) goto unsupported;`);
+            if (verify) {
+                lines.push(`        if (!SnowVerifyInstruction(state, ${i.repBody.pc}u, ${i.repBody.opcode}u, ${i.repBody.extension === undefined ? 'UINT32_MAX' : `${i.repBody.extension}u`})) return SNOW_AOT_CODE_CHANGED;`);
             }
             emitLinearOpC(i.repBody, `${id}_rep`);
             lines.push('    }');
@@ -1360,6 +1351,10 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
             continue;
         }
         if (emitLinearOpC(i, id)) continue;
+        if (i.operation === 'debug') {
+            lines.push('    state->pc = ' + id + 'u; return SNOW_AOT_DEBUG_TRAP;', '}');
+            continue;
+        }
         if (i.operation === 'conditional' || i.operation === 'conditional-call' || i.operation === 'debug-conditional' || i.operation === 'break-conditional') {
             lines.push(`    uint32_t sr_${id} = state->sr;`, `    uint32_t nv_${id} = sr_${id} ^ (sr_${id} >> 2);`);
             const base = i.condition & 7;
@@ -1378,7 +1373,7 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
             if (i.operation === 'break-conditional') {
                 lines.push(`    if (${condExpr}) {`, '        uint32_t after = (state->la + 1) & 0xffffffu;', '        if (SnowEndDo(state)) goto unsupported;', '        state->pc = after;', '        goto dispatch;', `    } else goto ${label(taken)};`, '}');
             } else if (i.operation === 'debug-conditional') {
-                lines.push(`    if (${condExpr}) goto unsupported;`, `    goto ${label(taken)};`, '}');
+                lines.push(`    if (${condExpr}) { state->pc = ${id}u; return SNOW_AOT_DEBUG_TRAP; }`, `    goto ${label(taken)};`, '}');
             } else if (i.operation === 'conditional-call') {
                 lines.push(
                     `    if (${condExpr}) {`,

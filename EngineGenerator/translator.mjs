@@ -39,7 +39,7 @@ export function decode(read, pc) {
     if (match(opcode, 0xffc0e0, 0x044040) && (opcode & 31) >= 4) return extension('LRA', {operation:'move', registerCode:opcode & 31, immediate:(pc + read(pc + 1)) & WORD_MASK});
     if (opcode === 0x00008c) return make('ENDDO', { operation: 'enddo' });
     if (match(opcode, 0xfffff0, 0x000210)) return make('BRKcc', {operation:'break-conditional', condition:opcode & 15});
-    if (opcode === 0x000301 && pc === 0x053add) return make('DEBUGcc', { operation: 'nop' });
+    if (opcode === 0x000200) return make('DEBUG', { operation: 'debug' });
     if (match(opcode, 0xfffff0, 0x000300)) {
         return make('DEBUGcc', { operation: 'debug-conditional', condition: opcode & 15 });
     }
@@ -796,19 +796,6 @@ export function analyze(read, entry, interruptVectors = [], observedTargets = []
     const list = [...instructions.values()].sort((a, b) => a.pc - b.pc);
     const at = new Map(list.map(instruction => [instruction.pc, instruction]));
     for (const instruction of list) {
-        const { memory } = instruction;
-        const overlapping = memory ? at.get(memory.address) : undefined;
-        /* The shared external space also holds data words inside code
-         * regions. A write may target an unrecognised/data word, but must
-         * not silently clobber a compiled instruction or its extension. */
-        const dataWord = overlapping &&
-            (overlapping.mnemonic === 'UNKNOWN' || overlapping.mnemonic === 'dc' ||
-                (!overlapping.operation && overlapping.length === 0));
-        if (memory?.access === 'write' && memory.address >= SNOW_EXTERNAL_BASE &&
-            !dataWord && (at.has(memory.address) || extensions.has(memory.address))) {
-            delete instruction.operation;
-            instruction.reason = 'Write overlaps statically decoded external code';
-        }
         if (conflicts.has(instruction.pc) ||
             (instruction.length === 2 && conflicts.has(instruction.pc + 1))) {
             delete instruction.operation;

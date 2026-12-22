@@ -6,7 +6,6 @@ uint32_t SnowAotRunInterruptTarget(uint32_t offset);
 uint32_t SnowAotRunTimerTarget(uint32_t offset, uint32_t word);
 int SnowInterruptPush(SnowAotState *state, uint32_t target, unsigned mask);
 uint32_t *SnowDataEaCell(SnowAotState *state, uint32_t ea, uint32_t space, uint32_t *next_rn);
-int SnowDmaFillYToX(SnowAotState *state, uint32_t source, uint32_t destination, uint32_t count);
 int SnowDmaCopy(SnowAotState *state, uint32_t src_space, uint32_t src, uint32_t dst_space,
                 uint32_t dst, uint32_t count, uint32_t mode);
 
@@ -388,19 +387,13 @@ int SnowBootRun(SnowAotState *state, SnowBootBus *bus, uint32_t budget) {
             uint32_t offset = bus->interrupt_vector_offset;
             int timer_vector = offset >= 0x54 && offset <= 0x5e;
             uint32_t handler;
-            if (offset == 0x18) {
-                if (!state->p_memory.words || state->p_memory.count <= 0x18 || state->p_memory.words[0x18] != 0x0d0dc2)
-                    return SNOW_AOT_INTERRUPT_PENDING;
-                handler = SnowAotRunInterruptTarget(offset);
-            } else if (offset >= 0x1a && offset <= 0x22 && !(offset & 1)) {
-                handler = SnowAotRunInterruptTarget(offset);
-            } else if (timer_vector) {
-                if (!state->p_memory.words || offset + 1 >= state->p_memory.count || state->p_memory.words[offset + 1])
-                    return SNOW_AOT_INTERRUPT_PENDING;
-                handler = SnowAotRunTimerTarget(offset, state->p_memory.words[offset]);
-            } else {
-                handler = SnowAotRunInterruptTarget(offset);
-            }
+            // Resolve the live vector, including vectors replaced after boot.
+            if (!state->p_memory.words || offset + 1 >= state->p_memory.count)
+                return SNOW_AOT_INTERRUPT_PENDING;
+            const uint32_t op = state->p_memory.words[offset];
+            if ((op & 0xfff000u) == 0x0d0000u) handler = op & 0xfffu;
+            else if (op == 0x0bf080u) handler = state->p_memory.words[offset + 1];
+            else return SNOW_AOT_INTERRUPT_PENDING;
             if (handler == UINT32_MAX || !SnowInterruptPush(state, handler, priority))
                 return SNOW_AOT_INTERRUPT_PENDING;
             if (offset >= 0x18 && offset <= 0x22 && !(offset & 1)) {

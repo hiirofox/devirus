@@ -127,14 +127,16 @@ bool VirusInstance::boot(uint32_t sampleRate) {
 }
 
 extern "C" VirusInstance *VirusInit(const VirusConfig *config) {
-    if (!config || config->abi_version != VIRUS_ABI_VERSION || config->flags ||
+    if (!config || config->abi_version != VIRUS_ABI_VERSION || (config->flags & ~VIRUS_FLAG_RAW_SINGLE) ||
         config->firmware_path || config->sample_rate < 8000 || config->sample_rate > 192000)
         return nullptr;
     try {
         auto instance = std::make_unique<VirusInstance>();
         const uint32_t requested = config->max_block_frames ? config->max_block_frames : 4096;
         instance->maxBlock = std::min<uint32_t>(requested, bufferedFrames);
-        return instance->boot(config->sample_rate) ? instance.release() : nullptr;
+        if (!instance->boot(config->sample_rate)) return nullptr;
+        VirusParamsSetRawSingle(instance->params, config->flags & VIRUS_FLAG_RAW_SINGLE);
+        return instance.release();
     } catch (...) {
         return nullptr;
     }

@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 const debug = fileURLToPath(new URL('.', import.meta.url));
 const reports = join(debug, 'err_report');
 const destination = join(debug, 'err_report_analyze');
-const engine = resolve(debug, '../engine');
+const engine = resolve(process.env.SNOW_ENGINE || (existsSync(join(debug, 'build/gen/cfg.json')) ? join(debug, 'build/gen') : join(debug, '../engine')));
 const options = new Map();
 let report;
 let parentPath;
@@ -155,6 +155,9 @@ try {
         const from = join(engine, file), to = join(snapshot, file);
         if (!file.endsWith('.c') || file === 'snow_firmware.c') { copyFileSync(from, to); continue; }
         let text = readFileSync(from, 'utf8');
+        // The analysis build replaces the runtime's lightweight last-writer
+        // hook with full physical-address history, including inlined copies.
+        text = text.replace(/\bSTORE\((?:state->pc|UINT32_MAX), \w+, \w+, (cell|dp), (.+?)\);/g, '*$1 = $2;');
         let count = 0;
         text = text.replace(/(\bint SnowMemoryAbs\([^\r\n]*\) \{[\s\S]*?)(^        \*cell = value;)/gm,
             (_, body, store) => `${body}        if (cell == snow_analysis_watch && *cell != value)\n` +

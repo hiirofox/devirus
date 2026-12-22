@@ -28,6 +28,7 @@ enum {
  * session must be serialized by the host. */
 int VirusParamsCreate(VirusParams **out, VirusParamsSubmit submit, void *context);
 void VirusParamsDestroy(VirusParams *params);
+void VirusParamsSetRawSingle(VirusParams *params, int raw);
 
 /* Pages 0x6e..0x73, Snow parts 0..3 and single edit buffer 0x40.
  * Parameter number and value are unsigned 7-bit. */
