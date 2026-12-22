@@ -228,8 +228,8 @@ export function planGraphs(entries, instructions, predecessors, returnPcs, page,
         const bodies = getBodies(entry);
         const patched = !!i.patches;
         const variants = new Map([i, ...(i.patches ?? [])].map(variant => {
-            const opcode = patched ? variant.opcode : undefined;
-            return [opcode, lowerVariant(variant, bodies.get(opcode))];
+            const opcode = patched ? variant.opc : undefined;
+            return [opcode, variant.field || variant.extended ? undefined : lowerVariant(variant, bodies.get(opcode))];
         }));
         if ([...variants.values()].some(Boolean)) candidates.set(i.pc, { pc: i.pc, patched, variants });
     }
@@ -428,7 +428,7 @@ export function emitGraph(graph, exactEntries, profile) {
     let code = `snow_graph_${first}: {\n` + init + pendingNzue +
         '    uint32_t snow_left = state->instructions_left;\n    uint32_t snow_exit_pc;\n    int snow_status;\n' +
         (loop ? '    uint32_t snow_lc = state->lc;\n' : '') +
-        snapshots.map(({ pc }) => `    const uint32_t snow_opcode_${pc} = SnowProgramWord(state, ${pc}u);\n`).join('');
+        snapshots.map(({ pc }) => `    const uint32_t snow_opcode_${pc} = SnowFetch(state, ${pc}u).opc;\n`).join('');
     function dispatch(banked) {
         if (entrances.length === 1) return `    goto ${label(first, banked)};\n`;
         return '    switch (snow_graph_entry) {\n' +
@@ -449,10 +449,9 @@ export function emitGraph(graph, exactEntries, profile) {
                 if (fixedOpcode !== undefined) {
                     output += body(node.variants.get(fixedOpcode), node.pc, cost, true, banked);
                 } else if (node.patched) {
-                    const opcode = node.pc < 0x20000 ? `snow_opcode_${node.pc}` : `SnowProgramWord(state, ${node.pc}u)`;
+                    const opcode = node.pc < 0x20000 ? `snow_opcode_${node.pc}` : `SnowFetch(state, ${node.pc}u).opc`;
                     output += `    switch (${opcode}) {\n`;
                     for (const [word, variant] of node.variants) {
-                        if (word === node.variants.keys().next().value) output += '    case UINT32_MAX:\n';
                         output += `    case ${word}u: {\n${body(variant, node.pc, cost, true, banked)}\n    }\n`;
                     }
                     output += `    default: { ${exact(node.pc, cost, banked)} }\n    }\n`;
@@ -474,8 +473,7 @@ export function emitGraph(graph, exactEntries, profile) {
         // these words stay valid until an exact exit or the next invocation.
         const words = [...opcodes].map(([pc, word]) => {
             const equal = `snow_opcode_${pc} == ${word}u`;
-            return nodes.get(pc).variants.keys().next().value === word ?
-                `(${equal} || snow_opcode_${pc} == UINT32_MAX)` : equal;
+            return equal;
         });
         const guard = [...(fixedMode ? [mode] : []), ...words].join(' && ');
         // Delay the range arithmetic until the cheap version guards pass.

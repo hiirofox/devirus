@@ -756,7 +756,7 @@ export function decode(read, pc) {
     return make('UNKNOWN', { length: 0, flow: 'stop', reason: 'Opcode or instruction width unrecognized' });
 }
 
-export function analyze(read, entry, interruptVectors = [], observedTargets = [], mutableJumps = new Map()) {
+export function analyze(read, entry, interruptVectors = [], observedTargets = []) {
     const instructions = new Map();
     const extensions = new Set();
     const conflicts = new Set();
@@ -777,14 +777,6 @@ export function analyze(read, entry, interruptVectors = [], observedTargets = []
         const { flow, length, target } = instruction;
         instruction.successors = [];
         if (target !== undefined) instruction.successors.push(target);
-        if (instruction.operation === 'jump' && instruction.length === 1 && mutableJumps.has(pc)) {
-            instruction.operation = 'mutable-jump';
-            instruction.variants = [...new Map([{ opcode: instruction.opcode, target }, ...mutableJumps.get(pc)]
-                .map(variant => [variant.opcode, variant])).values()];
-            for (const variant of instruction.variants) {
-                if (!instruction.successors.includes(variant.target)) instruction.successors.push(variant.target);
-            }
-        }
         const fallsThrough = ['next', 'call', 'branch', 'conditional-call', 'indirect-call', 'loop'].includes(flow) ||
             (flow === 'indirect-jump' && instruction.operation === 'indirect-conditional');
         if (length && fallsThrough) {
@@ -918,14 +910,13 @@ export function formBlocks(entry, instructions, interruptVectors, observedTarget
     const at = new Map();
     const leaders = new Set([entry, ...interruptVectors.map(vector => vector.handler), ...observedTargets.map(item => item.target)]);
     for (const instruction of instructions) {
-        const { pc, flow, patches = [], variants = [], jumpTable = [] } = instruction;
+        const { pc, flow, patches = [] } = instruction;
         const successors = [...new Set([
             ...instruction.successors, ...patches.flatMap(variant => variant.successors),
-            ...variants.map(variant => variant.target), ...jumpTable,
         ])];
         const terminal = flow !== 'next' || successors.length !== 1 ||
             patches.some(variant => variant.flow !== 'next') ||
-            jumpTable.length > 0 || loopBoundaries.has(pc);
+            instruction.opc !== undefined || loopBoundaries.has(pc);
         if (terminal) successors.forEach(target => leaders.add(target));
         at.set(pc, { successors, terminal });
     }

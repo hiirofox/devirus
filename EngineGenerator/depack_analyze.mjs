@@ -3,6 +3,7 @@ import { createHash } from 'node:crypto';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { spawnSync } from 'node:child_process';
+import { collectSmc } from './smc_training.mjs';
 import { readGuestProfile } from './split/guest_profile.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
@@ -32,9 +33,9 @@ function run(command, args, env = process.env) {
     if (r.error || r.status !== 0) throw Error(`${command} ${args.join(' ')}: ${r.error ?? r.status ?? r.signal}`);
 }
 
-function prepare(mode, name = mode, pages = hotPages, pcProfile) {
+function prepare(mode, name = mode, pages = hotPages, pcProfile, smc) {
     const source = join(work, name);
-    run(process.execPath, [join(root, 'generate.mjs'), mode, source]);
+    run(process.execPath, [join(root, 'generate.mjs'), mode, source], smc ? {...process.env, SNOW_SMC_PROFILE:smc} : process.env);
     run(process.execPath, [join(root, 'split/split.mjs'), join(source, 'snow.c'), source, '16',
         ...pages.map(String), ...(mode === 'release' ? ['--blocks'] : []),
         ...(pcProfile ? ['--pc-profile=' + pcProfile] : []),
@@ -65,10 +66,12 @@ function verify(name) {
 }
 
 function profileLayout() {
-    prepare('reference', 'tracked', []);
-    build('tracked', 'tracked', 'snow_train', ['-DSNOW_TRACK=ON', '-DSNOW_OPT_LEVEL=1']);
     const hits = join(work, 'pc-hits.txt');
-    train('tracked', { ...process.env, SNOW_HITS: hits });
+    const smc = collectSmc(work, join(work, 'build-tracked', 'snow_train' + exe), hits,
+        Number(timeout) * 1000, profile => {
+            prepare('reference', 'tracked', [], undefined, profile);
+            build('tracked', 'tracked', 'snow_train', ['-DSNOW_TRACK=ON', '-DSNOW_OPT_LEVEL=1']);
+        });
     const pages = new Map();
     for (const [pc, count] of readGuestProfile(hits).hits) {
         const page = pc >>> 9;
@@ -78,7 +81,10 @@ function profileLayout() {
 
     const selected = ranked.slice(0, hotPages.length).map(([page]) => page);
 
-    prepare('release', 'release', selected, hits);
+    prepare('release', 'release', selected, hits, smc);
+    copyFileSync(smc, join(work, 'release', 'smc-profile.json'));
+    prepare('reference', 'reference', hotPages, undefined, smc);
+    build('reference', 'reference', 'snow_verify');
     writeFileSync(join(work, 'release', 'hotness.json'), JSON.stringify({ selected, pages: ranked }, null, 2) + '\n');
 }
 
@@ -148,7 +154,7 @@ function publish() {
     const engine = resolve(root, '../engine');
     mkdirSync(dst);
     const files = buildInputs(src).concat('devirusConfig.cmake', 'cfg.json', 'layout.json');
-    if (existsSync(join(src, 'hotness.json'))) files.push('hotness.json');
+    for (const file of ['hotness.json', 'smc-profile.json']) if (existsSync(join(src, file))) files.push(file);
     for (const file of files) copyFileSync(join(src, file), join(dst, file));
     copyFileSync(join(work, 'snow.profdata'), join(dst, 'snow.profdata'));
     writeFileSync(join(dst, 'validation.json'), JSON.stringify({
@@ -166,11 +172,11 @@ function publish() {
     console.log('Published ' + engine);
 }
 
-if (stage === 'prepare' || stage === 'all') {
+if (stage === 'prepare') {
     prepare('reference');
     prepare('release');
 }
-if (stage === 'reference' || stage === 'all') build('reference', 'reference', 'snow_verify');
+if (stage === 'reference') build('reference', 'reference', 'snow_verify');
 if (stage === 'profile' || stage === 'all') profileLayout();
 if (stage === 'release') build('release', 'release', 'snow_verify');
 if (stage === 'pgo' || stage === 'all') pgo();

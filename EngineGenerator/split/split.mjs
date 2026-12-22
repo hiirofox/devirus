@@ -48,7 +48,7 @@ const end = source.indexOf('suspend: return 0;', start);
 const tail = source.indexOf('uint32_t SnowAotRunInterruptTarget', end);
 if (!(guard > 0 && guard < run && run < start && start < end && end < tail)) throw Error('Unexpected SnowAotRun layout');
 const common = source.slice(0, guard) + 'enum { SNOW_CONTINUE = -100 };\n' +
-    (track ? 'extern uint64_t snow_hits[1u << 20];\nextern uint64_t snow_edge_hits[], snow_opcode_hits[];\n' : '');
+    (track ? 'extern int snow_new_fetch; extern void SnowTrainFetch(SnowAotState *, uint32_t, uint32_t);\nextern uint64_t snow_hits[1u << 20];\nextern uint64_t snow_edge_hits[], snow_opcode_hits[];\n' : '');
 const body = source.slice(start, end);
 const blocks = [...body.matchAll(/^pc(\d+): \{/gm)];
 const labels = new Set(blocks.map(m => Number(m[1])));
@@ -271,13 +271,20 @@ for (const [i, m] of blocks.entries()) {
     let code = rawCode;
     if (track) {
         const instruction = instructions.get(pc);
-        if (pc < 0x20000 && instruction?.patches) {
+        // A dynamic site can raise CODE_CHANGED before reaching its first
+        // compiled arm. Observe the actual fetch, never the MOVEM payload.
+        if (instruction?.patches) {
+            code = code.replace('default: return SNOW_AOT_CODE_CHANGED;', 'default: snow_new_fetch = 1; return SNOW_AOT_CODE_CHANGED;');
+            code = code.replace('    switch (SnowFetch', '    if (state->instructions_left) SnowTrainFetch(state, ' + pc + 'u, ' + instruction.length + 'u);\n    switch (SnowFetch');
             code = code.replace(/^(pc\d+_(\d+): \{\n    state->pc = \d+;\n    if \(state->instructions_left == 0\) goto suspend;\n    state->instructions_left--;)/gm,
                 (_, entry, word) => {
                     const id = opcodeSites.push([pc, Number(word)]) - 1;
                     return `${entry}\n    ++snow_opcode_hits[${id}u];`;
                 });
         }
+        code = code.replace(/(if \(!SnowVerifyInstruction\(state, (\d+)u, \d+u, (\w+)\)\)) return SNOW_AOT_CODE_CHANGED;/g,
+            (_, check, address, ext) => check + ' { SnowTrainFetch(state, ' + address + 'u, ' +
+                (ext === 'UINT32_MAX' ? 1 : 2) + 'u); snow_new_fetch = 1; return SNOW_AOT_CODE_CHANGED; }');
         code = code.replaceAll('    state->instructions_left--;', `    state->instructions_left--;\n    ++snow_hits[${pc}u];`);
         const variantEdges = instruction && new Set([instruction, ...(instruction.patches ?? [])].flatMap(v => v.successors));
         if (variantEdges?.size > 1 && !['return', 'rti', 'indirect', 'indirect-conditional'].includes(instruction.operation)) {

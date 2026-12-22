@@ -4,6 +4,13 @@
 #include <string.h>
 #include "../verify/workload.h"
 #ifdef SNOW_TRACK
+#include "smc.h"
+int snow_new_fetch;
+#define TRAIN_FAILURE (snow_new_fetch ? 2 : 1)
+#else
+#define TRAIN_FAILURE 1
+#endif
+#ifdef SNOW_TRACK
 extern uint64_t snow_hits[1u << 20];
 extern uint64_t snow_edge_hits[];
 extern const uint32_t snow_edge_pcs[][2];
@@ -55,12 +62,15 @@ int main(int argc, char **argv)
         fprintf(stderr, "Usage: %s\n", argv[0]);
         return 1;
     }
+#ifdef SNOW_TRACK
+    if (atexit(dump_smc)) return 1;
+#endif
     const VirusConfig cfg = {VIRUS_ABI_VERSION, snow_rate, snow_block, 0, NULL};
     VirusInstance *virus = VirusInit(&cfg);
     if (!virus)
     {
         fprintf(stderr, "VirusInit failed\n");
-        return 1;
+        return TRAIN_FAILURE;
     }
     const int rc = SnowRenderWorkload(virus, NULL, NULL);
     if (rc != VIRUS_OK)
@@ -71,7 +81,7 @@ int main(int argc, char **argv)
                 rc, diag.pc, diag.address, diag.instruction);
     }
     VirusClose(virus);
-    if (rc != VIRUS_OK) return 1;
+    if (rc != VIRUS_OK) return TRAIN_FAILURE;
 #ifdef SNOW_TRACK
     if (dump_hits() != VIRUS_OK)
     {

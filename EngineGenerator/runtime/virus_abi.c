@@ -227,6 +227,7 @@ static int load_stream(VirusInstance *instance, uint32_t *entry_out) {
 static void destroy_instance(VirusInstance *instance) {
     if (!instance) return;
     VirusParamsDestroy(instance->params);
+    free(instance->state.program);
     free(instance->p_words);
     free(instance->x_words);
     free(instance->y_words);
@@ -251,6 +252,7 @@ VirusInstance *VirusInit(const VirusConfig *config) {
     if (!instance) return NULL;
     instance->sample_rate = config->sample_rate;
     instance->max_block_frames = max_block;
+    instance->state.program = calloc(SNOW_PROGRAM_SIZE, sizeof(SnowInstruction));
     instance->p_words = calloc(0x20000, sizeof(uint32_t));
     instance->x_words = calloc(0x20000, sizeof(uint32_t));
     instance->y_words = calloc(0x20000, sizeof(uint32_t));
@@ -262,7 +264,7 @@ VirusInstance *VirusInit(const VirusConfig *config) {
     instance->output_right = calloc(VIRUS_RING_CAPACITY, sizeof(int32_t));
     instance->output2_left = calloc(VIRUS_RING_CAPACITY, sizeof(int32_t));
     instance->output2_right = calloc(VIRUS_RING_CAPACITY, sizeof(int32_t));
-    if (!instance->p_words || !instance->x_words || !instance->y_words || !instance->external_words ||
+    if (!instance->state.program || !instance->p_words || !instance->x_words || !instance->y_words || !instance->external_words ||
         !instance->startup_words || !instance->input_left || !instance->input_right ||
         !instance->output_left || !instance->output_right ||
         !instance->output2_left || !instance->output2_right) {

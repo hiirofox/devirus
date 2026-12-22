@@ -17,10 +17,10 @@ if (hasLabels || hasWriters) {
     text = '#include "trace.h"\n' + text.replace(label, (line, _, exact, retry, graph, ram) => {
         const i = selected.get(Number(exact ?? retry ?? graph));
         if (!i || i.opcode === undefined) return line;
-        const words = [...new Set([i.opcode, ...(i.patches ?? i.variants ?? []).map(v => v.opcode)])];
+        const words = [...new Set([i, ...(i.patches ?? [])].map(v => v.opc ?? v.opcode))];
         const path = graph ? (ram ? 'graph-ram' : 'graph') : retry ? 'exact-retry' : 'pc-entry';
         return `${line}\n    { const uint32_t actual = SnowDebugProgramWord(state, ${i.pc}u);\n` +
-            `      if (actual != UINT32_MAX && ${words.map(w => `actual != ${w}u`).join(' && ')})\n` +
+            `      if (actual != UINT32_MAX && ${words.map(w => `${i.opc === undefined ? "actual" : "SnowDecodeWord(actual).opc"} != ${w}u`).join(' && ')})\n` +
             `          SnowDebugMismatch(${i.pc}u, actual, ${i.opcode}u, "${path}", state); }`;
     }).replace(movem, (line, statement, id, kind, address) => {
         if (!hasWriters || (kind === 'Abs' && !pcs.has(Number(address)))) return line;

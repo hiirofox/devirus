@@ -1,4 +1,4 @@
-import { copyFileSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
+import { readFileSync, copyFileSync, mkdirSync, readdirSync, writeFileSync } from 'node:fs';
 import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { loadFirmware } from './firmware.mjs';
@@ -15,7 +15,9 @@ const output = args[1] ? resolve(args[1]) : resolve(root, 'work', mode);
 const runtime = join(root, 'runtime');
 const loaded = loadFirmware(firmware);
 const { stream } = loaded;
-const main = snowProfile(loaded, firmware);
+const observations = process.env.SNOW_SMC_PROFILE
+    ? JSON.parse(readFileSync(process.env.SNOW_SMC_PROFILE, 'utf8')).observations : [];
+const main = snowProfile(loaded, firmware, observations);
 const code = emitC(main, 'SnowAotRun', { verify: mode === 'reference' });
 mkdirSync(output, { recursive: true });
 for (const file of readdirSync(runtime)) {

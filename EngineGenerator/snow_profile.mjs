@@ -1,9 +1,10 @@
 import { existsSync, readFileSync } from 'node:fs';
 import { join } from 'node:path';
-import { analyze, decode, formBlocks, hex } from './translator.mjs';
+import { specialize } from './smc.mjs';
+import { decode, formBlocks, hex } from './translator.mjs';
 
 // Firmware-specific reachability, overlay and mutable instruction hints.
-export function snowProfile(loaded, firmware) {
+export function snowProfile(loaded, firmware, profile = []) {
     const { memory, manifest } = loaded;
     const baseReadProgram = loaded.readProgram;
     // The firmware uploads code modules from X memory into P RAM at runtime.
@@ -199,13 +200,12 @@ export function snowProfile(loaded, firmware) {
             }
         }
     }
-    const mutableJumps = new Map([[0x293, [0x4f1c1, 0x4f1c2].map(pc => decode(readProgram, pc))
-        .filter(i => i.mnemonic === 'JMP' && i.operation === 'jump' && i.length === 1)
-        .map(({ opcode, target }) => ({ opcode, target }))]]);
     // MOVEM pairs at $687..$6e5 copy opcodes from the table at $6fe..$706.
     // Both voice paths receive the same selection, including JSR $6ef.
     const voiceWords = [0x6fe, 0x6ff, 0x700, 0x701, 0x702].map(readProgram);
-    const patchWords = new Map([
+    // Cold-start vocabulary. Training extends these seeds by observing fetches.
+    const seeds = new Map([
+        [0x293, [readProgram(0x4f1c1), readProgram(0x4f1c2)]],
         // Voice setup rewrites these single-word instructions on preset changes.
         [0x471, [0x0e5532]], [0x472, [0x0c04bc]], [0x48c, [0x0ed4e4]],
         [0x492, voiceWords], [0x4e4, voiceWords],
@@ -217,32 +217,18 @@ export function snowProfile(loaded, firmware) {
         [0x174b, [0x051415]], // uploaded Bcc variant, same target, condition GE
         [0x4a0, [0x0c052b]],
         [0x4a1, [0x0c053f]], [0x507, [0]],
-        [0x4f829, [0]], [0x4f839, [0x4dd058]], [0x4f861, [0]], [0x4f875, [0x14e178]], 
+        [0x4f829, [0]], [0x4f839, [0x4dd058]], [0x4f861, [0]], [0x4f875, [0x14e178]],
         [0x500ad, [0x565a00,0x5e5a00]], [0x500b1, [0,0x5e5a00]], [0x500b5, [0x565a00,0x5e5a00]], [0x500ba, [0x565a00,0x5e5a00]], [0x4fa28, [0]], [0x4fa4d, [0]], [0x478, [0]], [0x481, [0]], [0x488, [readProgram(0x661), readProgram(0x663)]],
         [0x498, [0]], [0x4a3, [readProgram(0x4f923)]], [0x4a9, [readProgram(0x4f926)]],
         [0x4aa, [readProgram(0x4f927)]], [0x4f7, [0]],
     ]);
-    const patches = new Map();
-    for (const [pc, words] of patchWords) {
-        const variants = [...new Set(words)].filter(word => word !== readProgram(pc)).map(word => {
-            const i = decode(addr => addr === pc ? word : readProgram(addr), pc);
-            if (!i.operation || i.length !== 1) throw Error(`Invalid patch at ${hex(pc)}`);
-            const successors = i.flow === 'jump' ? [i.target] : i.flow === 'next' ? [pc + 1] : [i.target, pc + 1];
-            for (const target of successors) observedTargets.push({ callSite: pc, target });
-            return { ...i, successors, patch: true };
-        });
-        if (variants.length) patches.set(pc, variants);
-    }
-    const main = analyze(readProgram, manifest.entry, interruptVectors, observedTargets, mutableJumps);
-    for (const i of main.instructions) if (patches.has(i.pc)) {
-        i.patches = patches.get(i.pc);
-        if (main.loopBoundaries[i.pc]) for (const variant of i.patches) variant.successors = i.successors;
-    }
-    if (main.conflicts.length) throw Error(main.conflicts.map(hex).join(','));
     for (const [pc, start] of [[0x50aab,0x46d7a],[0x50ae0,0x46d7b]]) {
-        const jump = main.instructions.find(i => i.pc === pc);
-        jump.jumpTable = Array.from({length:6}, (_,n) => memory.X[start + 4*n]);
+        seeds.set(pc, []);
+        for (let n = 0; n < 6; ++n)
+            observedTargets.push({callSite: pc, target: memory.X[start + 4*n]});
     }
+    const main = specialize(readProgram, manifest.entry, interruptVectors, observedTargets, seeds, profile);
+    if (main.conflicts.length) throw Error(main.conflicts.map(hex).join(','));
     main.blocks = formBlocks(main.entry, main.instructions, main.interruptVectors, main.observedTargets,
         new Map(Object.entries(main.loopBoundaries).map(([pc, targets]) => [Number(pc), targets])));
     return main;

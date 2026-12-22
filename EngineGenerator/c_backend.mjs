@@ -345,6 +345,7 @@ function emitAluC(lines, id, alu) {
 }
 
 export function emitC(cfg, symbol, { verify = true } = {}) {
+    const operand = i => i.extended ? "SnowProgramWord(state, " + (i.pc + 1) + "u)" : "SnowFetch(state, " + i.pc + "u).ope";
     const labels = new Set(cfg.instructions.map(i => i.pc));
     const variants = cfg.instructions.flatMap(i => [i, ...(i.patches ?? [])]);
     const returns = [...new Set(variants.filter(i => i.operation === 'call' ||
@@ -634,13 +635,15 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
             const op = i.immAluOp;
             const immVal = i.imm24 ? ((i.extension << 8) >> 8) : (i.immediate & 63);
             const immShifted = BigInt(immVal) << 24n;
+            const dynamicImm = i.opc === undefined ? null : i.extended ? operand(i) : '(' + operand(i) + ' >> 8)';
+            const logical = dynamicImm ? '((uint64_t)' + dynamicImm + ' << 24)' : 'UINT64_C(0x' + (BigInt(immVal & 0xffffff) << 24n).toString(16) + ')';
+            const arithmetic = dynamicImm ? '((uint64_t)((int32_t)(' + dynamicImm + ' << 8) >> 8) << 24)' : '(uint64_t)INT64_C(' + immShifted + ')';
             lines.push(`    if ((state->sr & 0x126000u) != 0) goto unsupported;`);
             if (op === 2 || op === 3 || op === 6) {
                 const cOp = op === 2 ? '|' : op === 3 ? '^' : '&';
-                const imm24 = BigInt(immVal & 0xffffff) << 24n;
                 lines.push(
                     `    uint64_t logicold_${id} = state->accumulators[${acc}] & UINT64_C(0x00ffffff000000);`,
-                    `    uint64_t logicres_${id} = logicold_${id} ${cOp} UINT64_C(0x${imm24.toString(16)});`,
+                    `    uint64_t logicres_${id} = logicold_${id} ${cOp} ${logical};`,
                     `    state->accumulators[${acc}] = (state->accumulators[${acc}] & UINT64_C(0x00ff000000ffffff)) | logicres_${id};`,
                     `    uint32_t lsr_${id} = state->sr & 0xfffff1u;`,
                     `    if (logicres_${id} == 0) lsr_${id} |= 4u;`,
@@ -653,7 +656,7 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
                 lines.push(
                     `    uint64_t ialu56_${id} = state->accumulators[${acc}] & UINT64_C(0x00ffffffffffffff);`,
                     `    int64_t ialusigned_${id} = ${signExtend(`ialu56_${id}`, 56)};`,
-                    `    uint64_t ialuimm56_${id} = (uint64_t)INT64_C(${immShifted.toString()}) & UINT64_C(0x00ffffffffffffff);`,
+                    `    uint64_t ialuimm56_${id} = ${arithmetic} & UINT64_C(0x00ffffffffffffff);`,
                     `    int64_t ialuimms_${id} = ${signExtend(`ialuimm56_${id}`, 56)};`,
                     `    int64_t ialudiff_${id} = ialusigned_${id} ${isSub ? '-' : '+'} ialuimms_${id};`
                 );
@@ -733,7 +736,12 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
         if (i.operation === 'move') {
             if (i.mac) emitMacC(lines, i);
             else if (i.alu) emitAluC(lines, id, i.alu);
-            if (i.registerCode === 14 || i.registerCode === 15) {
+            if (i.opc !== undefined) {
+                const reg = i.registerCode;
+                const high = reg < 8 || (reg >= 12 && reg <= 15);
+                const value = i.extended ? operand(i) : '(' + operand(i) + (high ? ' << 8)' : ' >> 8)');
+                lines.push('    SnowWriteMoveDest(state, 4u, ' + reg + 'u, ' + value + ');');
+            } else if (i.registerCode === 14 || i.registerCode === 15) {
                 const signedImm = BigInt((i.immediate << 8) >> 8) << 24n;
                 const val56 = (signedImm & 0x00ffffffffffffffn).toString(16);
                 lines.push(`    state->accumulators[${i.registerCode & 1}] = UINT64_C(0x${val56});`);
@@ -1066,7 +1074,7 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
         }
         if (i.operation === 'control' || i.operation === 'control-copy') {
             if (i.operation === 'control') {
-                lines.push(`    SnowControlWrite(state, ${i.control}u, ${i.immediate}u);`);
+                lines.push(`    SnowControlWrite(state, ${i.control}u, ${i.extended ? operand(i) : i.immediate + "u"});`);
             } else if (i.registerCode === 14 || i.registerCode === 15) {
                 const acc = i.registerCode & 1;
                 if (i.toControl) {
@@ -1110,11 +1118,11 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
     for (const i of variants) {
         const id = i.pc;
         if (i.patches) {
-            lines.push(`pc${id}: {`, `    state->pc = ${id};`, `    switch (SnowProgramWord(state, ${id}u)) {`,
-                ...[i, ...i.patches].map(v => `    case ${v.opcode}u: goto pc${id}_${v.opcode};`),
-                `    case UINT32_MAX: return SNOW_AOT_UNMAPPED;`, '    default: goto unsupported;', '    }', '}');
+            lines.push(`pc${id}: {`, `    state->pc = ${id};`, `    switch (SnowFetch(state, ${id}u).opc) {`,
+                ...[i, ...i.patches].map(v => `    case ${v.opc}u: goto pc${id}_${v.opc};`),
+                `    case UINT32_MAX: return SNOW_AOT_UNMAPPED;`, '    default: return SNOW_AOT_CODE_CHANGED;', '    }', '}');
         }
-        lines.push(i.patches || i.patch ? `pc${id}_${i.opcode}: {` : `pc${id}: {`, `    state->pc = ${id};`);
+        lines.push(i.patches || i.patch ? `pc${id}_${i.opc}: {` : `pc${id}: {`, `    state->pc = ${id};`);
         if (cfg.conflicts.length || !i.operation) {
             lines.push(`    return ${i.opcode === undefined ? 2 : 1};`, `}`);
             continue;
@@ -1123,7 +1131,7 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
             `    if (state->instructions_left == 0) goto suspend;`,
             `    state->instructions_left--;`
         );
-        if (!verify && i.flow === 'next' && !i.patches && !i.patch && !i.jumpTable) {
+        if (!verify && i.flow === 'next' && !i.patches && !i.patch) {
             const dataMove = i.operation === 'memory-ea' || i.operation === 'parallel-mem-reg';
             if ((!dataMove || i.registerCode < 32) && (loopBatchOps.has(i.operation) || dataMove)) {
                 lines.push('    /* snow-loop-batch */');
@@ -1133,15 +1141,7 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
             }
             if (ccrLinearOps.has(i.operation)) lines.push('    /* snow-ccr-linear */');
         }
-        if (i.jumpTable) {
-            lines.push('    if (SnowProgramWord(state, ' + id + 'u) != ' + i.opcode + 'u) goto unsupported;',
-                '    switch (SnowProgramWord(state, ' + (Number(id) + 1) + 'u)) {',
-                ...i.jumpTable.map(pc => '    case ' + pc + 'u: goto ' + label(pc) + ';'),
-                '    default: goto unsupported;', '    }', '}');
-            continue;
-        }
-        // Mutable jumps validate their current opcode in the dispatch switch.
-        if (verify && i.operation !== 'mutable-jump') {
+        if (verify && i.opc === undefined) {
             lines.push(`    if (!SnowVerifyInstruction(state, ${id}u, ${i.opcode}u, ${i.extension === undefined ? 'UINT32_MAX' : `${i.extension}u`})) return SNOW_AOT_CODE_CHANGED;`);
         }
 
@@ -1174,6 +1174,12 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
             }
             lines.push(`        state->pc = state->registers[${16 + i.addressRegister}] & 0xffffffu;`,
                 `        goto dispatch;`, `    }`, `    goto ${label(nextPc)};`, `}`);
+            continue;
+        }
+        if (i.branch && (i.flow === 'jump' || i.flow === 'call')) {
+            if (i.flow === 'call')
+                lines.push('    if (SnowCallPush(state, ' + (id + i.length) + 'u)) goto unsupported;');
+            lines.push('    state->pc = ' + operand(i) + ';', '    goto dispatch;', '}');
             continue;
         }
         if (i.operation === 'call') {
@@ -1370,7 +1376,13 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
             else condExpr = `((nv_${id} & 2u) | (sr_${id} & 4u)) == 0`;
             if (invert) condExpr = `!(${condExpr})`;
             const [taken, untaken] = i.successors;
-            if (i.operation === 'break-conditional') {
+            if (i.branch) {
+                lines.push('    if (' + condExpr + ') {');
+                if (i.flow === 'conditional-call')
+                    lines.push('        if (SnowCallPush(state, ' + untaken + 'u)) goto unsupported;');
+                lines.push('        state->pc = ' + operand(i) + ';', '        goto dispatch;',
+                    '    } else goto ' + label(untaken) + ';', '}');
+            } else if (i.operation === 'break-conditional') {
                 lines.push(`    if (${condExpr}) {`, '        uint32_t after = (state->la + 1) & 0xffffffu;', '        if (SnowEndDo(state)) goto unsupported;', '        state->pc = after;', '        goto dispatch;', `    } else goto ${label(taken)};`, '}');
             } else if (i.operation === 'debug-conditional') {
                 lines.push(`    if (${condExpr}) { state->pc = ${id}u; return SNOW_AOT_DEBUG_TRAP; }`, `    goto ${label(taken)};`, '}');
@@ -1388,12 +1400,6 @@ export function emitC(cfg, symbol, { verify = true } = {}) {
             continue;
         }
 
-        if (i.operation === 'mutable-jump') {
-            lines.push(`    switch (SnowProgramWord(state, ${id}u)) {`,
-                ...i.variants.map(variant => `    case ${variant.opcode}u: goto ${label(variant.target)};`),
-                '    default: goto unsupported;', '    }', '}');
-            continue;
-        }
         const next = i.successors[0];
         if (cfg.loopBoundaries[id]) {
             const targets = [...new Set(i.successors)];

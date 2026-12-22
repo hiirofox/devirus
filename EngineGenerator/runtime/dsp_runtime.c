@@ -248,6 +248,8 @@ int SnowDmaCopy(SnowAotState *state, uint32_t src_space, uint32_t src, uint32_t 
         uint32_t *dp = data_cell(state, dst_space, d);
         if (!sp || !dp) return 0;
         STORE(UINT32_MAX, dst_space, d, dp, *sp & WORD_MASK);
+        if (state->program && (dst_space == 2 || d >= 0x20000))
+            state->program[d] = SnowDecodeWord(*dp);
     }
     return 1;
 }
@@ -550,6 +552,8 @@ int SnowMemoryAbs(SnowAotState *state, uint32_t address, uint32_t space, uint32_
             return SNOW_AOT_UNSUPPORTED;
         }
         STORE(state->pc, space, address, cell, value);
+        if (space == 2 && state->program && address < SNOW_PROGRAM_SIZE)
+            state->program[address] = SnowDecodeWord(value);
     } else {
         uint32_t value = *cell & WORD_MASK;
         if (reg >= 32 && reg < 64) {

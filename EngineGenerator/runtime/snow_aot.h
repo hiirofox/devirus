@@ -2,6 +2,7 @@
 #define SNOW_AOT_H
 
 #include <stdint.h>
+#include "snow_smc.h"
 
 #ifdef __cplusplus
 extern "C" {
@@ -30,6 +31,7 @@ typedef struct SnowAotState {
     uint32_t event_target_pc;
     uint32_t event_sr_set;
     SnowAotMemory p_memory;
+    SnowInstruction *program; /* per-instance, indexed by the physical P address */
     uint32_t extra_x_base;
     SnowAotMemory extra_x_memory;
     uint32_t protect_code_writes;
@@ -42,6 +44,16 @@ typedef struct SnowAotState {
 } SnowAotState;
 
 uint32_t SnowProgramWord(SnowAotState *state, uint32_t address);
+
+// Lazy boot initialization and coherence for external X/Y aliases. A zero
+// slot already describes a NOP. Standalone diagnostic callers may omit RAM.
+static inline SnowInstruction SnowFetch(SnowAotState *state, uint32_t pc) {
+    uint32_t word = SnowProgramWord(state, pc);
+    if (!state->program || pc >= SNOW_PROGRAM_SIZE) return SnowDecodeWord(word);
+    SnowInstruction *slot = &state->program[pc];
+    if ((slot->opc | slot->ope) != word) *slot = SnowDecodeWord(word);
+    return *slot;
+}
 
 enum {
     SNOW_AOT_BUDGET = 0,
