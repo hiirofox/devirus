@@ -1,27 +1,32 @@
 # Virus TI 自动差分验证
 
-在仓库根目录打开 VS 2022 x64 Developer PowerShell。需要 Node、Python 3.12+、Ninja、CMake、clang-cl、项目固件和预设表。首次按 [StandardBench](../StandardBench.md) 的准备步骤检出指定版本的 dsp56300 和 asmjit。已有这两个目录时直接执行以下命令。
+在仓库根目录打开普通 PowerShell。需要 VS 2022 x64 C++ 工具链及 Windows SDK、Node、Python 3.12+、Ninja、CMake、clang-cl、项目固件和预设表。首次按 [StandardBench](../StandardBench.md) 的准备步骤检出指定版本的 dsp56300 和 asmjit。脚本自动加载 VS 环境，缺少预处理源码时调用 generate.prepare()。
 
 ```powershell
-python -c "import sys; sys.path.insert(0, 'sd88me_route'); import generate; generate.prepare()"
-cmake -S auto_verify -B auto_verify/build-local -G Ninja -DCMAKE_BUILD_TYPE=Release -DCMAKE_C_COMPILER=clang-cl -DCMAKE_CXX_COMPILER=clang-cl
-cmake --build auto_verify/build-local --parallel 12
-ctest --test-dir auto_verify/build-local --output-on-failure
+powershell -ExecutionPolicy Bypass -File auto_verify/build.ps1 -Test
 Set-Location auto_verify
-.\build-local\auto_verify.exe
+.\build\auto_verify.exe
 ```
 
-默认在构建目录的 gen 下生成当前 AOT，不修改发布库。要验证指定版本，另建构建目录，配置时传入 `-DSNOW_ENGINE=D:/path/to/engine`，目录应含同版生成源码和 native 包。旧版引擎须确保运行时支持多线程，否则请用单线程。
+默认使用 16 路并行编译，在 build/gen 下生成当前源码的 Release AOT，不修改发布库。可用 -Jobs 8 调整并行度。-Test 在构建后运行固定音色及回放测试。脚本不会自动启动无限挂机。
+
+从仓库根目录执行以下命令可以改用已发布的 engine/native 库及同版生成源码，产物为 auto_verify/build-published/auto_verify.exe。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File auto_verify/build.ps1 -Published -Test
+```
+
+如果关闭了 Native 的 restore_single，连续切换音色后 Native 会保留历史，当前参考器仍会重新初始化。此时跨音色差异可能来自起始状态，当前单段录制也可能无法独立复现。-Test 不覆盖这种情况。
 
 ## 挂机与复现
 
 无参数时启动 16 个线程，Ctrl+C 结束。下列命令从 auto_verify 目录执行。
 
 ```powershell
-.\build-local\auto_verify.exe --seconds 600 --threads 16 --seed 123 --reports reports
-.\build-local\auto_verify.exe --check 0 17 441 2825
+.\build\auto_verify.exe --seconds 600 --threads 16 --seed 123 --reports reports
+.\build\auto_verify.exe --check 0 17 441 2825
 $record = Get-ChildItem reports -Recurse -Filter *.events.txt | Sort-Object LastWriteTime -Descending | Select-Object -First 1
-if ($record) { .\build-local\auto_verify.exe --replay $record.FullName }
+if ($record) { .\build\auto_verify.exe --replay $record.FullName }
 ```
 
 时限按实际时间计算。每个任务每 88200 个音频帧切换一次音色，随机发送音符、弯音、控制器和复音触后。最多同时按下 32 个不同键，按键时间 0.4 到 12 秒。换音色会重载合成器状态，跨段的松键仍按原时刻发送，实际发声可能提前结束。每个任务使用独立种子，多线程的任务分配顺序取决于调度，精确复现请用录制。

@@ -9,7 +9,8 @@ if(NOT SNOW_ENGINE)
     set(generator "${ROOT}/EngineGenerator")
     find_program(NODE node REQUIRED)
     file(GLOB inputs CONFIGURE_DEPENDS "${generator}/*.mjs" "${generator}/runtime/*"
-        "${generator}/cmake/*" "${generator}/split/*.mjs")
+        "${generator}/cmake/*" "${generator}/split/*.mjs"
+        "${ROOT}/firmware/*.bin" "${ROOT}/firmware/*.json" "${ROOT}/firmware/*.csv")
     set_property(DIRECTORY APPEND PROPERTY CMAKE_CONFIGURE_DEPENDS ${inputs})
     execute_process(COMMAND "${NODE}" "${generator}/generate.mjs" release "${SNOW_ENGINE}"
         WORKING_DIRECTORY "${ROOT}" COMMAND_ERROR_IS_FATAL ANY)

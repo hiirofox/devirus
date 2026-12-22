@@ -423,8 +423,8 @@ int VirusProcessMidi(VirusInstance *instance, const uint8_t *bytes, uint32_t cou
 
 int VirusLoadParams(VirusInstance *instance, const uint8_t *data, size_t size) {
     if (!instance || !instance->params) return VIRUS_ERR_ARGUMENT;
-    if (data && size == 512 && (data[0] == 8 || data[0] == 9))
-        restore_single(instance);
+    //if (data && size == 512 && (data[0] == 8 || data[0] == 9))
+    //    restore_single(instance);
     int result = LoadParams(instance->params, data, size);
     return result == VIRUS_PARAMS_OK ? VIRUS_OK :
         result == VIRUS_PARAMS_FORMAT ? VIRUS_ERR_PARAMS_FORMAT : VIRUS_ERR_PARAMS_TRANSPORT;
