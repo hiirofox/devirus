@@ -77,6 +77,20 @@ for (const [callSite, start, end, step] of [
         }
     }
 }
+// JSR (R5) at $54be8 uses X:(R2+N2). Each selector table starts with
+// its maximum index. Bit 22 tags alternatives in the second table.
+for (const base of [0x56aea, 0x56b05]) {
+    if (memory.X[base - 1] !== 25) continue;
+    for (let index = 0; index <= 25; ++index) {
+        const tableWord = base + index;
+        const target = memory.X[tableWord] & ~0x400000;
+        const key = `54be8:${target}`;
+        if (target >= 0x40000 && target < 0x60000 && !seenTargets.has(key)) {
+            seenTargets.add(key);
+            observedTargets.push({callSite: 0x54be8, tableWord, target});
+        }
+    }
+}
 for (const [callee, jumpSite] of [[0x5203c, 0x52046], [0x52047, 0x5204f]]) {
     for (let pc = 0; pc < 0x100000 - 1; pc++) {
         if (readProgram(pc) === 0x0bf080 && readProgram(pc + 1) === callee) {

@@ -1,3 +1,4 @@
+#include "pcm.h"
 #include "ref.h"
 #include "virus_presets.h"
 #include <algorithm>
@@ -71,6 +72,7 @@ struct Pair {
   using Jit = std::unique_ptr<Ref, decltype(&closeRef)>;
   Aot a{nullptr, VirusClose};
   Jit j{nullptr, closeRef};
+  PcmAlignment pcm;
   U ha = basis, hj = basis, frames = 0, nonzero = 0;
   int preset = -1, rcA = 0, rcJ = 0;
   std::string failure;
@@ -78,20 +80,17 @@ struct Pair {
   bool status(const char *where) {
     if (!rcA && !rcJ)
       return true;
-    failure = std::string(where) + " AOT=" + std::to_string(rcA) +
-              " JIT=" + std::to_string(rcJ);
+    failure = std::string("DSP_ERROR ") + where +
+              " AOT=" + std::to_string(rcA) + " JIT=" + std::to_string(rcJ);
     return false;
   }
   bool load(int index) {
     if (index < 0 || index >= VIRUS_PRESET_COUNT)
       throw std::runtime_error("invalid preset");
     preset = index;
-    // A complete single resets all DSP state on both sides. The current
-    // preset segment alone is sufficient for a deterministic replay.
-    frames = nonzero = 0;
-    ha = hj = basis;
-    events.str("");
-    events << "SNOW_DEBUG_V1 44100 441\n";
+    // Replay needs the entire input history when a single preserves state.
+    if (!a)
+      events << "SNOW_DEBUG_V1 44100 441\n";
     const auto &p = virus_presets[index];
     if (!a) {
       VirusConfig cfg = {VIRUS_ABI_VERSION, rate, block, 0, nullptr};
@@ -99,9 +98,14 @@ struct Pair {
     }
     rcA = a ? VirusLoadParams(a.get(), p.data, p.size) : VIRUS_ERR_MEMORY;
     events << "P " << index << " " << rcA << "\n";
-    j.reset();
-    j.reset(createRef(p.data));
-    rcJ = j ? 0 : VIRUS_ERR_STATE;
+    bool restored = false;
+    if (j)
+      rcJ = loadRef(j.get(), p.data, restored);
+    if (!j || (restored && !rcJ)) {
+      j.reset();
+      j.reset(createRef(p.data));
+      rcJ = j ? 0 : VIRUS_ERR_STATE;
+    }
     return status("preset");
   }
   bool midi(int s, int d1, int d2) {
@@ -114,6 +118,31 @@ struct Pair {
     events << "M " << s << " " << d1 << " " << d2 << " " << rcA << "\n";
     return status("MIDI");
   }
+  void compare(const PcmAlignment::Frame &x, const PcmAlignment::Frame &y,
+               U i) {
+    for (int c = 0; c < 2; ++c) {
+      hashSample(ha, x[c]);
+      hashSample(hj, y[c]);
+      nonzero += (x[c] & 0x7fffffff) != 0;
+    }
+    if (x == y)
+      return;
+    if (failure.empty()) {
+      failure =
+          "DIVERGED frame=" + std::to_string(i) + (x[0] != y[0] ? " L" : " R");
+      detail << "native_frame jit_frame native_L native_R jit_L jit_R (float32 "
+                "bits)\n";
+    }
+    if (differences++ < 8)
+      detail << std::dec << i + std::max(0, -pcm.shift) << " "
+             << i + std::max(0, pcm.shift) << std::hex << " " << x[0] << " "
+             << x[1] << " " << y[0] << " " << y[1] << "\n";
+  }
+  U differences = 0;
+  void finish() {
+    if (failure.empty())
+      pcm.finish([this](auto x, auto y, U i) { compare(x, y, i); });
+  }
   bool render(int n) {
     if (!a || !j || n < 1 || n > block)
       throw std::runtime_error("invalid block");
@@ -123,39 +152,17 @@ struct Pair {
     rcJ = blockRef(j.get(), y[0], y[1], n);
     if (!status("render"))
       return false;
-    int first = -1, channel = 0, bad = 0;
-    for (int i = 0; i < n; ++i) {
-      for (int c = 0; c < 2; ++c) {
-        auto u = bits(x[c][i]), v = bits(y[c][i]);
-        hashSample(ha, u);
-        hashSample(hj, v);
-        nonzero += (u & 0x7fffffff) != 0;
-        if (u != v) {
-          if (first < 0) {
-            first = i;
-            channel = c;
-          }
-          ++bad;
-        }
-      }
-    }
-    if (first >= 0) {
-      failure = "PCM frame=" + std::to_string(frames + first) +
-                (channel ? " R" : " L");
-      detail << "block_start=" << frames << " block_frames=" << n
-             << " differing_samples=" << bad
-             << "\nframe native_L native_R jit_L jit_R (float32 bits)\n";
-      for (int i = std::max(0, first - 3); i < std::min(n, first + 8); i++)
-        detail << std::dec << frames + i << std::hex << " " << bits(x[0][i])
-               << " " << bits(x[1][i]) << " " << bits(y[0][i]) << " "
-               << bits(y[1][i]) << "\n";
-    }
+    for (int i = 0; i < n; ++i)
+      pcm.push({bits(x[0][i]), bits(x[1][i])}, {bits(y[0][i]), bits(y[1][i])},
+               [this](auto l, auto r, U t) { compare(l, r, t); });
     frames += n;
-    return first < 0;
+    return failure.empty();
   }
   std::string summary() const {
     std::ostringstream out;
-    out << "preset=" << preset << " " << (failure.empty() ? "OK" : failure)
+    out << "preset=" << preset << " "
+        << (failure.empty() ? (pcm.shift ? "SHIFT_EXACT" : "EXACT") : failure)
+        << " shift=" << pcm.shift << " compared=" << pcm.compared
         << " frames=" << frames << " active_samples=" << nonzero
         << " hash=" << std::hex << ha << "/" << hj;
     return out.str();
@@ -200,8 +207,7 @@ void trial(int id, U seed) {
   Random rng{std::mt19937_64(seed)};
   Pair pair;
   U now = 0, nextEvent = 0, nextLoad = 0, segment = 0;
-  // Notes remain scheduled across preset boundaries. A firmware single
-  // cuts sounding voices, but their key-up times still belong to the input.
+  // Key-up times remain scheduled across preset boundaries.
   std::array<U, 128> off{};
   int voices = 0;
   try {
@@ -264,8 +270,9 @@ void trial(int id, U seed) {
         ++stats[id].done;
     }
   } catch (const std::exception &e) {
-    pair.failure = std::string("exception: ") + e.what();
+    pair.failure = std::string("DSP_ERROR exception: ") + e.what();
   }
+  pair.finish();
   if (!pair.failure.empty())
     pair.report(id, seed, segment, now);
 }
@@ -293,6 +300,11 @@ int replay(const fs::path &path) {
     if (kind == "END" && f >> x) {
       if (pair.preset < 0 || x < 0 || x > 1 || (f >> kind))
         break;
+      pair.finish();
+      if (!pair.failure.empty()) {
+        pair.dump(std::cout);
+        return 1;
+      }
       std::cout << pair.summary() << "\n";
       return 0;
     }
@@ -326,6 +338,7 @@ int check(int argc, char **argv) {
           break;
       }
     }
+    p.finish();
     if (p.failure.empty()) {
       ++pass;
       active += p.nonzero != 0;

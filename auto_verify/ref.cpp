@@ -151,6 +151,15 @@ Ref *createRef(const uint8_t *data) {
   return p.release();
 }
 void closeRef(Ref *p) { delete p; }
+int loadRef(Ref *p, const uint8_t *data, bool &restored) {
+  // Older packages restore the original P bank from their boot snapshot.
+  // A continuous load keeps the attached JIT memory and live registers.
+  auto state = ref_state(p->v);
+  auto attached = state->p_memory.words;
+  int rc = VirusLoadParams(p->v, data, 512);
+  restored = state->p_memory.words != attached;
+  return rc;
+}
 int midiRef(Ref *p, const uint8_t *b, unsigned n) {
   return VirusProcessMidi(p->v, b, n);
 }
