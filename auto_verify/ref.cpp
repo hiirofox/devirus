@@ -19,6 +19,7 @@ struct Port final : IPeripherals {
   SnowAotState *s = nullptr;
   unsigned tag;
   bool touched = false;
+  bool readEsaiStatus = false;
 #ifdef STATE_DIFF
   unsigned lastAddress = 0, lastValue = 0;
   bool lastWrite = false;
@@ -28,6 +29,7 @@ struct Port final : IPeripherals {
       : IPeripherals(PeripheralType::PeripheralsNop), tag(space << 24) {}
   TWord read(TWord a, Instruction inst) override {
     touched = true;
+    readEsaiStatus = a == (tag ? 0xffff93 : 0xffffb3);
     TWord v = 0;
     if (s && !tag && a == 0xffffc6 && (inst == Btst_pp || inst == Btst_qq)) {
       auto b = (SnowBootBus *)s->peripheral_context;
@@ -44,6 +46,7 @@ struct Port final : IPeripherals {
   const TWord *readAsPtr(TWord, Instruction) override { return nullptr; }
   void write(TWord a, TWord v) override {
     touched = true;
+    readEsaiStatus = false;
 #ifdef STATE_DIFF
     lastAddress = tag | a;
     lastValue = v;
@@ -120,6 +123,8 @@ extern "C" int jit_step(SnowAotState *s, uint32_t budget) {
     j.sync(s);
   auto start = cpu.getInstructionCounter();
   j.x.touched = j.y.touched = false;
+  j.x.readEsaiStatus = j.y.readEsaiStatus = false;
+  bool idle = false;
   while (j.debt + cpu.getInstructionCounter() - start < budget) {
     if (r.pc.var >= 0x100000) {
       s->pc = r.pc.var;
@@ -134,14 +139,15 @@ extern "C" int jit_step(SnowAotState *s, uint32_t budget) {
       s->pc = prev;
       return SNOW_AOT_UNSUPPORTED;
     }
-    // Match SnowBootRun idle accounting for a taken ESAI status self-loop.
-    if (prev == r.pc.var && prev == 0x52005 && j.x.touched &&
-        s->memory[2].words[0x32005] == 307981u) {
-      // Only the next external clock edge can change the polling result.
-      unsigned elapsed = unsigned(cpu.getInstructionCounter() - start);
-      if (elapsed + j.debt < budget)
-        j.debt = budget - elapsed;
-      break;
+    // Match boot.c's ESAI wait exit, including the host drain at the end
+    // of the slice. Only a taken single-instruction polling loop qualifies.
+    if (prev == r.pc.var && (j.x.readEsaiStatus || j.y.readEsaiStatus) &&
+        cpu.getInstructionCounter() - before == 1) {
+      const auto op = SnowProgramWord(s, prev);
+      const auto bit = op & 31u;
+      // BRCLR/BRSET or JCLR/JSET qq, with S and the condition masked out.
+      idle = (bit == 13 || bit == 6) &&
+             ((op & 0xffc080u) == 0x048000u || (op & 0xffc080u) == 0x018080u);
     }
     if (j.x.touched || j.y.touched || r.sp.var < s->sp)
       break;
@@ -153,14 +159,14 @@ extern "C" int jit_step(SnowAotState *s, uint32_t budget) {
   }
   unsigned used = unsigned(cpu.getInstructionCounter() - start) + j.debt;
   j.debt = used > budget ? used - budget : 0;
-  s->instructions_left = used < budget ? budget - used : 0;
+  s->instructions_left = !idle && used < budget ? budget - used : 0;
   s->pc = s->event_next_pc = r.pc.var;
   s->sr = cpu.getSR().var;
   s->sp = r.sp.var;
   s->sc = r.sc.var;
   for (int i = 0; i < 16; i++)
     s->stack[i] = r.ss[i].var;
-  return SNOW_AOT_INTERRUPT_CHECK;
+  return idle ? SNOW_AOT_ESAI_WAIT : SNOW_AOT_INTERRUPT_CHECK;
 }
 Ref *createRef(const uint8_t *data) {
   VirusConfig config = {1, 44100, 441, 0, nullptr};

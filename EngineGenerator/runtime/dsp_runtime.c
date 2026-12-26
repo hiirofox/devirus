@@ -36,9 +36,10 @@ void SnowRepeatDiv(SnowAotState *state, unsigned acc, unsigned src, uint32_t cou
     for (uint32_t step = 0; step < count; ++step) {
         const uint64_t shifted = (value << 1) | carry;
         const uint64_t adjustment = (value ^ divisor) >> 63 ? divisor : 0u - divisor;
+        // DIV sets V on the shift alone, before adding/subtracting the divisor.
+        overflow = (unsigned)((shifted ^ value) >> 63);
         value = shifted + adjustment;
         carry = (~value >> 63) << 8;
-        overflow = (unsigned)((shifted ^ value) >> 63);
         limit |= overflow;
     }
     state->accumulators[acc] = value >> 8;

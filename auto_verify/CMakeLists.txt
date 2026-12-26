@@ -53,6 +53,15 @@ adapt_source(jitops [=[fprintf(stderr, "*** JIT errNotImplemented: opcode=$%06X\
     [=[extern void reportUnsupported(TWord); reportUnsupported(op);]=])
 list(REMOVE_ITEM route_dsp_sources "${DSP}/dsp.cpp")
 list(REMOVE_ITEM route_jit_sources "${DSP}/jitops.cpp")
+# x64 LSL and LSR both emit ccr_update_ifZero while batch mode disables
+# per-flag clears. Include Z in the initial clear so a prior Z cannot stick.
+if("${DSP}/jitops_alu_x64.cpp" IN_LIST route_jit_sources)
+    adapt_source(jitops_alu_x64
+        "CcrBatchUpdate bu(*this, static_cast<CCRMask>(CCR_N | CCR_C | CCR_V));"
+        "CcrBatchUpdate bu(*this, static_cast<CCRMask>(CCR_N | CCR_Z | CCR_C | CCR_V));")
+    list(REMOVE_ITEM route_jit_sources "${DSP}/jitops_alu_x64.cpp")
+    list(APPEND route_jit_sources "${CMAKE_CURRENT_BINARY_DIR}/bus_jitops_alu_x64.cpp")
+endif()
 add_library(dsp563_asmjit_pcm_ref STATIC ref.cpp bus.c
     "${CMAKE_CURRENT_BINARY_DIR}/bus_dsp.cpp" "${CMAKE_CURRENT_BINARY_DIR}/bus_jitops.cpp"
     ${route_base_sources} ${route_dsp_sources} ${route_jit_sources})
@@ -76,6 +85,11 @@ if(WIN32)
 endif()
 include(CTest)
 if(BUILD_TESTING)
+    add_executable(rep_div_test ../EngineGenerator/verify/rep_div_test.c)
+    target_include_directories(rep_div_test PRIVATE "${SNOW_ENGINE}")
+    target_link_libraries(rep_div_test PRIVATE devirus::virus_abi)
+    add_dependencies(auto_verify rep_div_test)
+    add_test(NAME rep_div_flags COMMAND rep_div_test)
     add_executable(pcm_test pcm_test.cpp)
     add_dependencies(auto_verify pcm_test)
     add_test(NAME alignment COMMAND pcm_test)
