@@ -55,4 +55,6 @@ if(BUILD_TESTING)
     endforeach()
     add_test(NAME dynamic_debug_replay
         COMMAND dynamic_debug --replay "${CMAKE_CURRENT_SOURCE_DIR}/smoke.events.txt")
+    add_test(NAME voice_callback_5579
+        COMMAND dynamic_debug --replay "${CMAKE_CURRENT_SOURCE_DIR}/5579.events.txt")
 endif()

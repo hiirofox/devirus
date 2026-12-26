@@ -266,7 +266,8 @@ VirusInstance *VirusInit(const VirusConfig *config) {
     instance->x_words = calloc(0x20000, sizeof(uint32_t));
     instance->y_words = calloc(0x20000, sizeof(uint32_t));
     instance->external_words = calloc(0xe0000, sizeof(uint32_t));
-    instance->startup_words = calloc(0x41000, sizeof(uint32_t));
+    // External X/Y share a linear backing up to the peripheral window.
+    instance->startup_words = calloc(0xffff80u - 0x100000u, sizeof(uint32_t));
     instance->input_left = calloc(VIRUS_RING_CAPACITY, sizeof(int32_t));
     instance->input_right = calloc(VIRUS_RING_CAPACITY, sizeof(int32_t));
     instance->output_left = calloc(VIRUS_RING_CAPACITY, sizeof(int32_t));
@@ -297,9 +298,9 @@ VirusInstance *VirusInit(const VirusConfig *config) {
     state->memory[2].count = 0xe0000;
     state->p_memory.words = instance->p_words;
     state->p_memory.count = 0x20000;
-    state->extra_x_base = 0x8f0000;
+    state->extra_x_base = 0x100000;
     state->extra_x_memory.words = instance->startup_words;
-    state->extra_x_memory.count = 0x41000;
+    state->extra_x_memory.count = 0xffff80u - state->extra_x_base;
 
     update_clock(instance);
     if (!instance->cycles_per_slot) {

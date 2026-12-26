@@ -61,7 +61,7 @@ struct Port final : IPeripherals {
 };
 struct Ref {
   DefaultMemoryValidator validator;
-  Memory mem{validator, 0x100000, 0x931000, 0x20000};
+  Memory mem{validator, 0x100000, 0x1000000, 0x20000};
   Port x{0}, y{1};
   DSP cpu{mem, &x, &y};
   VirusInstance *v = nullptr;
@@ -78,6 +78,7 @@ struct Ref {
     copy(s->memory[1], mem.getMemAreaPtr(MemArea_Y));
     copy(s->p_memory, mem.getMemAreaPtr(MemArea_P));
     copy(s->memory[2], s->p_memory.words + 0x20000);
+    copy(s->extra_x_memory, s->p_memory.words + s->extra_x_base);
     auto &r = cpu.regs();
     r.x.var = s->registers[4] | (uint64_t(s->registers[5]) << 24);
     r.y.var = s->registers[6] | (uint64_t(s->registers[7]) << 24);
@@ -95,9 +96,9 @@ struct Ref {
     config.aguSupportBitreverse = true;
     config.linkJitBlocks = false;
     config.maxDoIterations = 1;
-#ifdef STATE_DIFF
+    // Reference execution must not run a multi-op block past an IRQ or
+    // peripheral boundary. The performance benchmark has its own adapter.
     config.maxInstructionsPerBlock = 1;
-#endif
     config.dynamicPeripheralAddressing = true;
     cpu.getJit().setConfig(config);
     sync(s);

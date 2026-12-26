@@ -157,7 +157,11 @@ export function snowProfile(loaded, firmware, profile = []) {
         // callback in f2 (e.g. preset 5545). Match the inline code header.
         if (f0 === desc + 6 && f1 >= desc - 32 && f1 < desc &&
             memory.X[desc + 4] === 0 && readProgram(desc + 5) === 0x000200 &&
-            (readProgram(f0) === 0x60db00 || readProgram(f0) === 0x64db00) &&
+            // A single generic MOVE also matches unrelated overlay tables.
+            // Recognize paired X:(R3)+ loads into address registers.
+            (readProgram(f0) === 0x60db00 || readProgram(f0) === 0x64db00 ||
+             (f0 === f2 && (readProgram(f0) & 0xf8ffff) === 0x60db00 &&
+              (readProgram(f0 + 1) & 0xf8ffff) === 0x60db00)) &&
             !atmDescriptors.has(desc))
             observedTargets.push({callSite: 0x0e89, tableWord: desc, target: f0});
         if (f0 >= 0x40000 && f0 < 0x60000 && f0 === f2 && f1 >= 0x40000 && f1 < desc && desc - f1 <= 32 && readProgram(desc - 1) === 0x00000c) {

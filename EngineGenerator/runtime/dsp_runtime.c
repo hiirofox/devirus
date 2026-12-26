@@ -207,11 +207,11 @@ static inline __attribute__((always_inline)) uint32_t *find_data_cell(
         return state->memory[2].words + (address - 0x020000);
 #endif
     if (address >= 0x100000) {
-        uint32_t index = address >= 0xfc0000 ? 0x1000 + address - 0xfc0000 : address - state->extra_x_base;
+        uint32_t index = address - state->extra_x_base;
         SnowAotMemory *view = &state->extra_x_memory;
         /* The high external bank at extra_x_base is shared by the X and Y
          * buses, matching the bridged external memory of the DSP56367. */
-        result = space <= 1 && address < 0xffff80 && (address >= 0xfc0000 || index < 0x1000) && view->words && index < view->count ? &view->words[index] : 0;
+        result = space <= 1 && address < 0xffff80 && view->words && index < view->count ? &view->words[index] : 0;
     } else if (address >= 0x020000) {
         uint32_t index = address - 0x020000;
         result = state->memory[2].words && index < state->memory[2].count ? &state->memory[2].words[index] : 0;
