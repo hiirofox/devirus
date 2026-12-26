@@ -60,8 +60,7 @@ function workload(count) {
                 }
             }
             if (now === nextPreset) {
-                // Stop old keys and retrigger held ones on both engines, since
-                // loading a single restores a boot snapshot on Native.
+                // Stress same-frame Note Off, full Single load and retrigger.
                 for (const key of held.keys()) midi(128, key, 0);
                 let index;
                 do index = random(0, count - 1); while (index === preset);

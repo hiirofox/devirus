@@ -1,6 +1,7 @@
 param(
     [ValidateRange(1,64)][int]$Jobs = 16,
     [switch]$Published,
+    [switch]$StateDiff,
     [switch]$Test
 )
 $ErrorActionPreference = 'Stop'
@@ -62,7 +63,9 @@ try {
             "-DSNOW_ENGINE:PATH=$engine" "-DCMAKE_C_COMPILER=$clang" "-DCMAKE_CXX_COMPILER=$clang"
         if ($LASTEXITCODE) { throw 'auto_verify configure failed' }
     }
-    cmake --build $build --parallel $Jobs --target auto_verify
+    $targets = @('auto_verify')
+    if ($StateDiff) { $targets += 'state_diff' }
+    cmake --build $build --parallel $Jobs --target $targets
     if ($LASTEXITCODE) { throw 'auto_verify build failed' }
     if ($Test) {
         ctest --test-dir $build --output-on-failure --no-tests=error

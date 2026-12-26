@@ -19,6 +19,10 @@ struct Port final : IPeripherals {
   SnowAotState *s = nullptr;
   unsigned tag;
   bool touched = false;
+#ifdef STATE_DIFF
+  unsigned lastAddress = 0, lastValue = 0;
+  bool lastWrite = false;
+#endif
   unsigned invalid = 0;
   Port(unsigned space)
       : IPeripherals(PeripheralType::PeripheralsNop), tag(space << 24) {}
@@ -27,15 +31,24 @@ struct Port final : IPeripherals {
     TWord v = 0;
     if (s && !tag && a == 0xffffc6 && (inst == Btst_pp || inst == Btst_qq)) {
       auto b = (SnowBootBus *)s->peripheral_context;
-      return b->host_rx[b->host_rx_head];
-    }
-    if (s && !s->peripheral_read(s, tag | a, &v))
+      v = b->host_rx[b->host_rx_head];
+    } else if (s && !s->peripheral_read(s, tag | a, &v))
       invalid = tag | a;
+#ifdef STATE_DIFF
+    lastAddress = tag | a;
+    lastValue = v;
+    lastWrite = false;
+#endif
     return v;
   }
   const TWord *readAsPtr(TWord, Instruction) override { return nullptr; }
   void write(TWord a, TWord v) override {
     touched = true;
+#ifdef STATE_DIFF
+    lastAddress = tag | a;
+    lastValue = v;
+    lastWrite = true;
+#endif
     if (s && !s->peripheral_write(s, tag | a, v))
       invalid = tag | a;
   }
@@ -79,6 +92,9 @@ struct Ref {
     config.aguSupportBitreverse = true;
     config.linkJitBlocks = false;
     config.maxDoIterations = 1;
+#ifdef STATE_DIFF
+    config.maxInstructionsPerBlock = 1;
+#endif
     config.dynamicPeripheralAddressing = true;
     cpu.getJit().setConfig(config);
     sync(s);
@@ -129,6 +145,11 @@ extern "C" int jit_step(SnowAotState *s, uint32_t budget) {
     }
     if (j.x.touched || j.y.touched || r.sp.var < s->sp)
       break;
+#ifdef STATE_DIFF
+    // Keep the scheduler's real slice for idle accounting, but yield after
+    // one JIT dispatch (a REP may retire more than one instruction).
+    break;
+#endif
   }
   unsigned used = unsigned(cpu.getInstructionCounter() - start) + j.debt;
   j.debt = used > budget ? used - budget : 0;

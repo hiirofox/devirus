@@ -23,10 +23,21 @@ static int DebugBootRun(SnowAotState *s, SnowBootBus *bus, uint32_t budget) {
 
 #include "virus_abi.h"
 #define VirusProcessBlock DebugProcessBlockImpl
+#define VirusClose DebugCloseImpl
 #define SnowBootRun DebugBootRun
 #include <virus_abi.c>
 #undef SnowBootRun
+#undef VirusClose
 #undef VirusProcessBlock
+
+void VirusClose(VirusInstance *v) {
+#ifdef VIRUS_HOST_H
+    if (v) fprintf(stderr, "[host] confirmed=%u/%u reply_left=%u midi=%u commands=%u rx=%u\n",
+        v->host.acknowledged, v->host.sent, v->host.reply_left,
+        v->host.midi_count, v->host.used, v->bus.host_rx_count);
+#endif
+    DebugCloseImpl(v);
+}
 
 int VirusProcessBlock(VirusInstance *v, float *left, float *right, uint32_t frames) {
     debug_has_boot_status = 0;

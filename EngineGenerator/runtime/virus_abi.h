@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define VIRUS_ABI_VERSION 1u
-/* Omit host All Sound Off before full single dumps. */
+/* Raw replay: submit immediately without scheduling or automatic All Sound Off. */
 #define VIRUS_FLAG_RAW_SINGLE 1u
 
 typedef struct VirusInstance VirusInstance;
@@ -60,8 +60,8 @@ void VirusClose(VirusInstance *instance);
  * silent; the firmware's DSP sees zero ADC samples. */
 int VirusProcessBlock(VirusInstance *instance, float *left, float *right, uint32_t frames);
 
-/* Queues raw MIDI bytes in order. Bytes are transported over the real HDI08
- * host interface and consumed by the firmware's MIDI parser. Returns
+/* Queues MIDI bytes in order for the next available DSP audio frame.
+ * A pending Single delays delivery until the DSP reply completes. Returns
  * VIRUS_ERR_MIDI_FULL if the firmware has not drained the queue yet; the call
  * then leaves the queue unchanged and the host should retry later. */
 int VirusProcessMidi(VirusInstance *instance, const uint8_t *bytes, uint32_t count);
@@ -73,9 +73,10 @@ int VirusSetOutputSource(VirusInstance *instance, uint32_t source);
 /* Parameter snapshot using the firmware's HDI08 parameter protocol.
  * LoadParams applies a VSP1 snapshot, SaveParams writes one, and ChangeParam
  * edits one 7-bit parameter value. A NULL output queries the required size.
- * Loading a 512-byte firmware single (version 8 or 9) restores the warmed
- * DSP first, discarding active voices, effect tails and queued MIDI. Send
- * new notes after the load. VSP1 edits do not reset the DSP. */
+ * Full 512-byte Singles (version 8/9) use the live DSP. The controller sends
+ * All Sound Off on channel 1, queues the dump ahead of same-frame MIDI and
+ * waits for the DSP reply before sending MIDI or another dump. Consecutive pending
+ * Singles coalesce. VSP1 edits retain order. Success means queued. */
 int VirusLoadParams(VirusInstance *instance, const uint8_t *data, size_t size);
 int VirusSaveParams(VirusInstance *instance, uint8_t *output, size_t *size);
 int VirusChangeParam(VirusInstance *instance, uint8_t page, uint8_t part, uint8_t number, uint8_t value);

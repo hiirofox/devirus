@@ -1,5 +1,6 @@
 #include "virus_abi.h"
 #include "virus_params.h"
+#include "../../EngineGenerator/runtime/virus_host.h"
 
 #include "dsp56kEmu/dsp.h"
 #include "firmware.inl"
@@ -23,6 +24,7 @@ struct VirusInstance {
     Peripherals56367 y;
     Peripherals56362 x{&y};
     DSP dsp{memory, &x, &y};
+    VirusHost host{};
     VirusParams *params = nullptr;
     std::array<StereoFrame, bufferedFrames> output;
     uint64_t read = 0;
@@ -37,12 +39,17 @@ struct VirusInstance {
 };
 
 namespace {
-int submit(void *context, const uint32_t *words, size_t count) {
+int writeHdi(void *context, const uint32_t *words, size_t count) {
     auto& hdi = static_cast<VirusInstance*>(context)->x.getHDI08();
     const auto& queue = hdi.rxData();
     if (count > queue.capacity() - queue.size()) return 1;
     hdi.writeRX(words, count);
     return 0;
+}
+
+int submit(void *context, const uint32_t *words, size_t count) {
+    auto &v = *static_cast<VirusInstance*>(context);
+    return VirusHostParams(&v.host, words, count, &v, writeHdi, v.x.getHDI08().rxData().size());
 }
 
 // The local Snow input is the post-bootstrap HDI08 command stream.
@@ -111,9 +118,11 @@ bool VirusInstance::boot(uint32_t sampleRate) {
         const auto l = frame.empty() ? 0 : frame[0][0];
         const auto r = frame.size() < 2 ? 0 : frame[1][0];
         output[written++ % output.size()] = {dsp2sample<float>(l), dsp2sample<float>(r)};
+        if (host.used || host.midi_count)
+            VirusHostPump(&host, this, writeHdi, x.getHDI08().rxData().size(), 1);
     });
     auto& hdi = x.getHDI08();
-    hdi.setWriteTxCallback([&hdi] { hdi.readTX(); });
+    hdi.setWriteTxCallback([this, &hdi] { VirusHostTx(&host, hdi.readTX()); });
     hdi.setHostFlags(0, 1);
     if (VirusParamsCreate(&params, submit, this) != VIRUS_PARAMS_OK) return false;
     if (!advance(64, 400000000)) return false;
@@ -135,7 +144,8 @@ extern "C" VirusInstance *VirusInit(const VirusConfig *config) {
         const uint32_t requested = config->max_block_frames ? config->max_block_frames : 4096;
         instance->maxBlock = std::min<uint32_t>(requested, bufferedFrames);
         if (!instance->boot(config->sample_rate)) return nullptr;
-        VirusParamsSetRawSingle(instance->params, config->flags & VIRUS_FLAG_RAW_SINGLE);
+        instance->host.raw = (config->flags & VIRUS_FLAG_RAW_SINGLE) != 0;
+        VirusParamsSetRawSingle(instance->params, instance->host.raw);
         return instance.release();
     } catch (...) {
         return nullptr;
@@ -161,17 +171,8 @@ extern "C" int VirusProcessBlock(VirusInstance *instance, float *left, float *ri
 
 extern "C" int VirusProcessMidi(VirusInstance *instance, const uint8_t *bytes, uint32_t count) {
     if (!instance || (!bytes && count)) return VIRUS_ERR_ARGUMENT;
-    auto& hdi = instance->x.getHDI08();
-    if (count > hdi.rxData().capacity() - hdi.rxData().size()) return VIRUS_ERR_MIDI_FULL;
-    std::array<TWord, 64> words;
-    for (uint32_t offset = 0; offset < count;) {
-        const auto batch = std::min<uint32_t>(count - offset, words.size());
-        for (uint32_t i = 0; i < batch; ++i)
-            words[i] = (TWord(bytes[offset + i]) << 16) | 0xffff;
-        hdi.writeRX(words.data(), batch);
-        offset += batch;
-    }
-    return VIRUS_OK;
+    return VirusHostMidi(&instance->host, bytes, count, instance, writeHdi)
+        ? VIRUS_ERR_MIDI_FULL : VIRUS_OK;
 }
 
 extern "C" int VirusLoadParams(VirusInstance *instance, const uint8_t *data, size_t size) {

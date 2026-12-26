@@ -9,7 +9,7 @@ extern "C" {
 #endif
 
 #define VIRUS_ABI_VERSION 1u
-/* Omit host All Sound Off before full single dumps. */
+/* Raw replay: submit immediately without scheduling or automatic All Sound Off. */
 #define VIRUS_FLAG_RAW_SINGLE 1u
 
 typedef struct VirusInstance VirusInstance;
@@ -31,7 +31,8 @@ enum {
     VIRUS_ERR_DSP = -9
 };
 
-/* Set flags to zero and firmware_path to NULL. The Snow firmware is embedded.
+/* Set flags to zero for scheduled delivery or VIRUS_FLAG_RAW_SINGLE for raw
+ * replay. Set firmware_path to NULL. The Snow firmware is embedded.
  * Serialize calls on each instance. Distinct instances can render independently. */
 VirusInstance *VirusInit(const VirusConfig *config);
 void VirusClose(VirusInstance *instance);

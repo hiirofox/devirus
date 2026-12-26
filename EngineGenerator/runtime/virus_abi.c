@@ -1,6 +1,7 @@
 #include "virus_abi.h"
 #include "snow_boot.h"
 #include "virus_params.h"
+#include "virus_host.h"
 
 #include <stdlib.h>
 #include <string.h>
@@ -50,6 +51,7 @@ struct VirusInstance {
     uint32_t max_block_frames;
     uint32_t booted;
 
+    VirusHost host;
     VirusParams *params;
     VirusDiagnostics diagnostics;
 };
@@ -82,7 +84,7 @@ static uint32_t ring_count(uint32_t write, uint32_t read) {
     return write - read;
 }
 
-static int submit_params(void *context, const uint32_t *words, size_t count) {
+static int write_hdi(void *context, const uint32_t *words, size_t count) {
     VirusInstance *instance = context;
     if (!instance || !words || count > SNOW_HOST_CAPACITY - instance->bus.host_rx_count)
         return 1;
@@ -91,10 +93,15 @@ static int submit_params(void *context, const uint32_t *words, size_t count) {
     return SnowHostSubmit(&instance->bus, words, (unsigned)count, 2) ? 0 : 1;
 }
 
+static int submit_params(void *context, const uint32_t *words, size_t count) {
+    VirusInstance *v = context;
+    return VirusHostParams(&v->host, words, count, v, write_hdi, v->bus.host_rx_count);
+}
+
 static void drain_host(VirusInstance *instance) {
     uint32_t word;
     while (SnowHostRead(&instance->bus, &word)) {
-        /* Host status/parameter channel; consumed and discarded. */
+        VirusHostTx(&instance->host, word);
     }
 }
 
@@ -131,6 +138,8 @@ static void tick_slot(VirusInstance *instance) {
         instance->output2_left[write & VIRUS_RING_MASK] = instance->pending_left2;
         instance->output2_right[write & VIRUS_RING_MASK] = (int32_t)(int32_t)(slot1.words[0] << 8) >> 8;
         instance->output_write = write + 1;
+        if (instance->host.used || instance->host.midi_count)
+            VirusHostPump(&instance->host, instance, write_hdi, instance->bus.host_rx_count, 1);
     }
     instance->slot_phase = slot0.tx_slot;
 }
@@ -304,7 +313,8 @@ VirusInstance *VirusInit(const VirusConfig *config) {
         return NULL;
     }
 
-    VirusParamsSetRawSingle(instance->params, config->flags & VIRUS_FLAG_RAW_SINGLE);
+    instance->host.raw = (config->flags & VIRUS_FLAG_RAW_SINGLE) != 0;
+    VirusParamsSetRawSingle(instance->params, instance->host.raw);
 
     /* Run the firmware through its initialization until the ESAI path has
      * produced audio frames and the MIDI/HDI08 service is live. */
@@ -369,19 +379,8 @@ int VirusSetOutputSource(VirusInstance *instance, uint32_t source) {
 
 int VirusProcessMidi(VirusInstance *instance, const uint8_t *bytes, uint32_t count) {
     if (!instance || (!bytes && count)) return VIRUS_ERR_ARGUMENT;
-    uint32_t words[64];
-    uint32_t offset = 0;
-    while (offset < count) {
-        uint32_t batch = count - offset;
-        if (batch > 64) batch = 64;
-        if (batch > SNOW_HOST_CAPACITY - instance->bus.host_rx_count) batch = SNOW_HOST_CAPACITY - instance->bus.host_rx_count;
-        if (!batch) return VIRUS_ERR_MIDI_FULL;
-        for (uint32_t i = 0; i < batch; i++)
-            words[i] = ((uint32_t)bytes[offset + i] << 16) | 0xffffu;
-        if (!SnowHostSubmit(&instance->bus, words, batch, 2)) return VIRUS_ERR_MIDI_FULL;
-        offset += batch;
-    }
-    return VIRUS_OK;
+    return VirusHostMidi(&instance->host, bytes, count, instance, write_hdi)
+        ? VIRUS_ERR_MIDI_FULL : VIRUS_OK;
 }
 
 int VirusLoadParams(VirusInstance *instance, const uint8_t *data, size_t size) {

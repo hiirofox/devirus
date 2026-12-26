@@ -1,5 +1,24 @@
 # Virus TI 自动差分验证
 
+## 状态分歧定位器（Windows 可选调试目标）
+
+从仓库根目录构建并回放一份 auto_verify 的 SNOW_DEBUG_V1 录制。将示例路径替换成实际的 .events.txt 文件。
+
+```powershell
+powershell -ExecutionPolicy Bypass -File auto_verify/build.ps1 -Published -StateDiff
+$exe = 'auto_verify/build-published/state_diff.exe'
+& $exe auto_verify/continuous.events.txt
+& $exe auto_verify/continuous.events.txt 1000 --align-idle
+```
+
+默认在每次派发前检查 PC、指令字、寄存器、栈、总线时钟、HDI08 接收数量、定时器挂起位及 DMA 寄存器。加载音色、渲染块结束和发现状态分歧时检查内存。可选正整数指定额外的内存检查间隔（派发次数），设为 1 可查找首次可见的写入差异，速度很慢。每块还会逐位比较 PCM。
+
+出现分歧时查看标准错误中的录制行号、块起始帧、最近 16 次派发和两侧现场。clock 和 step 为十进制，PC、操作码、寄存器和事件参数为十六进制。event 是 AOT 的事件描述，jit_read / jit_write 是 JIT 端口访问值，参数含义可能不同。退出码 0 表示本次检查匹配，1 表示观察到分歧，2 表示输入或执行失败。支持 44100 Hz、441 帧块的 P/M/B/END 序列。
+
+单步调度与正常块执行不同，REP 可能一次执行多条。首个观察到的分歧不一定是音频差异的根因。默认保留双方各自的等待处理。可选 --align-idle 在双方执行同一 ESAI 状态轮询回跳时，让 JIT 也消耗剩余时间片，用于继续寻找后续差异。aligned_waits 记录干预次数。仅定位器启用这些调试行为，无需重新生成发布库。
+
+## 常规验证
+
 在仓库根目录打开普通 PowerShell。需要 VS 2022 x64 C++ 工具链及 Windows SDK、Node、Python 3.12+、Ninja、CMake、clang-cl、项目固件和预设表。首次按 [StandardBench](../StandardBench.md) 的准备步骤检出指定版本的 dsp56300 和 asmjit。脚本自动加载 VS 环境，缺少预处理源码时调用 generate.prepare()。
 
 ```powershell
