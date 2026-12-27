@@ -41,6 +41,13 @@ target_include_directories(dynamic_debug PRIVATE ../mintest)
 
 include(CTest)
 if(BUILD_TESTING)
+    set(runtime "${CMAKE_CURRENT_SOURCE_DIR}/../EngineGenerator/runtime")
+    add_executable(snow_schedule_test ../EngineGenerator/verify/schedule_test.c
+        "${runtime}/boot.c" "${runtime}/dsp_runtime.c" "${runtime}/esai.c")
+    target_include_directories(snow_schedule_test PRIVATE "${runtime}")
+    target_compile_features(snow_schedule_test PRIVATE c_std_11)
+    add_dependencies(dynamic_debug snow_schedule_test)
+    add_test(NAME snow_schedule_continuations COMMAND snow_schedule_test)
     if(EXISTS "${SNOW_ENGINE}/virus_host.h")
         add_executable(virus_host_test ../EngineGenerator/verify/host_test.c)
         target_include_directories(virus_host_test PRIVATE "${SNOW_ENGINE}")

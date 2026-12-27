@@ -53,7 +53,7 @@ const end = source.indexOf('suspend: return 0;', start);
 const tail = source.indexOf('uint32_t SnowAotRunInterruptTarget', end);
 if (!(guard > 0 && guard < run && run < start && start < end && end < tail)) throw Error('Unexpected SnowAotRun layout');
 const common = (useBlocks ? '#define SNOW_FIXED_ABI_MEMORY 1\n' : '') +
-    source.slice(0, guard) + 'enum { SNOW_CONTINUE = -100 };\n' +
+    source.slice(0, guard) + 'int SnowRefillCpu(SnowAotState *state);\n' + 'enum { SNOW_CONTINUE = -100 };\n' +
     (track ? 'extern int snow_new_fetch; extern void SnowTrainFetch(SnowAotState *, uint32_t, uint32_t);\nextern uint64_t snow_hits[1u << 20];\nextern uint64_t snow_edge_hits[], snow_opcode_hits[];\n' : '');
 const body = source.slice(start, end);
 const blocks = [...body.matchAll(/^pc(\d+): \{/gm)];
@@ -118,6 +118,26 @@ function emitBatch(span, bodies, restorePrefix, region, retryPrefix, ram) {
             exactEntries.add(pc);
             preflight = region.emitPreflight(region.instructions[index],
                 `${retryPrefix(index)}goto snow_exact_${pc};`);
+        } else if (!region) {
+            // A generic batch has no RAM proof. Bail before the instruction
+            // (including AGU updates) so an MMIO callback sees its own clock,
+            // not the prepaid end of a block or the start of a DO loop.
+            const checks = [];
+            for (const m of bodies[index].matchAll(/\bSnow(MemoryEa(?:Linear)?|StoreAccumulatorPostincrement|MemoryAbs)\(state, (\d+)u?, (\d+)u?,/g)) {
+                if (m[1] === 'MemoryAbs') {
+                    if (+m[3] < 2 && (+m[2] & 0xffffff) >= 0xffff80) checks.push('1');
+                } else {
+                    const ea = m[1] === 'StoreAccumulatorPostincrement' ? 24 + Number(m[2]) : Number(m[2]);
+                    const mode = ea >> 3;
+                    const addr = mode === 5 || mode === 7 ? `SnowEaAddress(state, ${ea}u, NULL)` :
+                        `state->registers[${16 + (ea & 7)}]`;
+                    checks.push(`(${addr} & WORD_MASK) >= 0xffff80u`);
+                }
+            }
+            if (checks.length) {
+                exactEntries.add(pc);
+                preflight = `    if (${checks.join(' || ')}) { ${retryPrefix(index)}goto snow_exact_${pc}; }\n`;
+            }
         }
         return '{\n' + preflight + (region?.instructions[index].body ?? bodies[index])
             .replace(/\bgoto (unsupported|unmapped);/g, (_, target) => `do { ${restore}goto ${target}; } while (0);`)
@@ -311,6 +331,24 @@ for (const [i, m] of blocks.entries()) {
             });
         }
     }
+    // Keep the known successors in the C graph. A scheduled event may run
+    // nested ISRs, so select the branch using the restored PC, never the
+    // shared event fields which a nested instruction may have overwritten.
+    if (!localState) {
+        const jump = dest => labels.has(Number(dest)) ? 'goto pc' + dest + ';' : 'return SNOW_CONTINUE;';
+        code = code.replace(/(    state->event_next_pc = irqpc_\w+;\n)    return 7;/g,
+            '$1    return state->refill ? SNOW_RTI : SNOW_AOT_INTERRUPT_CHECK;');
+        code = code.replace(/(    state->event_target_pc = (\d+);\n)?    state->event_next_pc = (\d+);\n    return (3|4|5|6|7|10|SNOW_AOT_MMIO_EA);/g,
+            (_, targetLine, target, next, event) => {
+                if ((event === '6') !== !!targetLine) throw Error('Unknown MMIO branch at ' + pc);
+                return (targetLine ?? '') + `    state->event_next_pc = ${next};\n` +
+                    `    if (!state->refill) return ${event};\n` +
+                    `    int rc = state->refill(state, ${event});\n` +
+                    '    if (rc != SNOW_REFILLED) return rc;\n' +
+                    (targetLine ? `    if (state->pc == ${target}u) ${jump(target)}\n` : '') +
+                    '    ' + jump(next);
+            });
+    }
     code = code.replace(/goto pc(\d+);/g, (edge, dest) => {
         if (!labels.has(Number(dest))) throw Error('Missing PC ' + dest);
         const target = dest >>> shift;
@@ -496,6 +534,17 @@ for (const [page, entries] of pages) {
         + paths.cases
         + '    default: return SNOW_AOT_UNMAPPED;\n    }\n'
         + paths.code + source.slice(end, tail);
+    // Only the scalar tail needs a refill. Batched instructions, DO loops
+    // and graph segments already preflight their full cost. Refill before
+    // fetching a mutable word: a DMA completion may change its opcode.
+    if (!localState) {
+        const refill = '    if (__builtin_expect(!state->instructions_left, 0)) {\n' +
+            '        int rc = SnowRefillCpu(state);\n' +
+            '        if (rc != SNOW_REFILLED) return rc;\n    }';
+        body = body.replaceAll('    if (state->instructions_left == 0) goto suspend;', refill)
+            .replaceAll('    if (!state->instructions_left) goto suspend;', refill)
+            .replace(/^    switch \(SnowFetch\(/gm, refill + '\n    switch (SnowFetch(');
+    }
     if (localState) {
         // Fixed-ABI memory/MMIO helpers leave PC and budget alone. REP also
         // uses the remaining budget to update rep_cycles_left.
@@ -514,6 +563,7 @@ for (const [page, entries] of pages) {
     if (hotUnits.has(page)) hotUnits.set(page, hotUnits.get(page) + code);
     else units[index] += code;
 }
+dispatch += 'int SnowRefillCpu(SnowAotState *state) { return state->refill ? state->refill(state, 0) : SNOW_AOT_BUDGET; }\n';
 dispatch += table + '};\nint SnowAotRun(SnowAotState *state, uint32_t budget) {\n'
     + '    if (!SnowBeginRun(state, budget)) return SNOW_AOT_BUDGET;\n'
     + '    for (;;) {\n        uint32_t page = state->pc >> ' + shift + ';\n'

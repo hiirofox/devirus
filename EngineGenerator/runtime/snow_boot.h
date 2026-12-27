@@ -30,6 +30,11 @@ typedef struct SnowBootBus {
     /* HDI08 receive interrupt pacing, matching the DSP56367 host port:
      * at most one receive interrupt per byte, spaced by the rate limit. */
     uint64_t clock;
+    uint64_t timer_clock, timer_deadline;
+    uint32_t cpu_budget, cpu_slice, irq_depth;
+    uint32_t (*extend_slot)(void *context);
+    int (*sync_wait)(void *context);
+    void *slot_context;
     uint64_t host_rx_clock;
     uint32_t host_rx_wait;
     uint32_t host_tx_pending;

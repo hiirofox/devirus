@@ -215,7 +215,7 @@ try {
                 'int SnowBootRun(SnowAotState *state, SnowBootBus *bus, uint32_t budget) {\n    analysis_at(state, bus->clock, "boot");');
             text = insertOnce(text, '        int result = SnowAotRun(state, slice);',
                 '        ++analysis_slice;\n        analysis_at(state, bus->clock, "aot");\n        int result = SnowAotRun(state, slice);\n        analysis_at(state, bus->clock, "after-aot");');
-            text = insertOnce(text, '            if (!SnowDmaCopy(state, src_space, bus->dma_dsr[ch], dst_space, bus->dma_ddr[ch], count, mode)) {',
+            text = insertOnce(text, '        if (!SnowDmaCopy(state, src_space, bus->dma_dsr[ch], dst_space, bus->dma_ddr[ch], count, mode)) {',
                 `            analysis_at(state, bus->clock, "dma");\n` +
                 `            if (bus->dma_ddr[ch] <= ${addr}u && (mode == 2u ? bus->dma_ddr[ch] == ${addr}u : ${addr}u - bus->dma_ddr[ch] < count)) {\n` +
                 '                fprintf(stderr, "[watch-dma] channel=%u mode=%u src_space=%u src=%06x dst_space=%u dst=%06x count=%u clock=%" PRIu64 "\\n",\n' +

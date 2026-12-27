@@ -34,6 +34,8 @@ struct VirusInstance {
     int32_t pending_left2;
     int32_t pending_input_right;
     uint32_t last_pctl;
+    uint32_t run_slice, run_frames;
+    uint64_t run_start, run_limit;
 
     int32_t *input_left;
     int32_t *input_right;
@@ -144,8 +146,42 @@ static void tick_slot(VirusInstance *instance) {
     instance->slot_phase = slot0.tx_slot;
 }
 
+// An ESAI poll can stop at a DMA/timer boundary *inside* the slot.
+// Preserve the host service point without returning through PC dispatch.
+static int sync_wait(void *context) {
+    VirusInstance *v = context;
+    if (ring_count(v->output_write, v->output_read) >= v->run_frames ||
+        v->bus.pll_control != v->last_pctl) return 0;
+    drain_host(v);
+    return 1;
+}
+
+// Cross an audio slot without unwinding the DSP stack. Account each
+// completed slice here, leaving the final partial slice to advance().
+static uint32_t extend_slot(void *context) {
+    VirusInstance *v = context;
+    if (ring_count(v->output_write, v->output_read) >= v->run_frames ||
+        v->instructions + v->run_slice - v->run_start > v->run_limit ||
+        v->bus.pll_control != v->last_pctl) return 0;
+    v->instructions += v->run_slice;
+    drain_host(v);
+    while (v->instructions >= v->next_slot_instruction) {
+        tick_slot(v);
+        v->next_slot_instruction += v->cycles_per_slot;
+    }
+    uint64_t left = v->next_slot_instruction - v->instructions;
+    v->run_slice = left > 200000u ? 200000u : (uint32_t)left;
+    return v->run_slice;
+}
+
 static int advance(VirusInstance *instance, uint32_t frames, uint64_t max_instructions) {
     uint64_t start_instructions = instance->instructions;
+    instance->run_start = start_instructions;
+    instance->run_limit = max_instructions;
+    instance->run_frames = frames;
+    instance->bus.slot_context = instance;
+    instance->bus.extend_slot = extend_slot;
+    instance->bus.sync_wait = sync_wait;
     while (ring_count(instance->output_write, instance->output_read) < frames) {
         while (instance->instructions >= instance->next_slot_instruction) {
             tick_slot(instance);
@@ -154,8 +190,9 @@ static int advance(VirusInstance *instance, uint32_t frames, uint64_t max_instru
         uint32_t slice = (uint32_t)(instance->next_slot_instruction - instance->instructions);
         if (slice > 200000u) slice = 200000u;
         if (!slice) slice = 1;
+        instance->run_slice = slice;
         int status = SnowBootRun(&instance->state, &instance->bus, slice);
-        uint64_t executed = slice - instance->state.instructions_left;
+        uint64_t executed = instance->run_slice - instance->state.instructions_left;
         instance->instructions += executed;
         drain_host(instance);
         if (instance->bus.pll_control != instance->last_pctl) {
