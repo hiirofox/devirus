@@ -61,7 +61,7 @@ int SnowAotRun(SnowAotState *s, uint32_t budget) {
         }
         ++resumed;
     } else if (s->pc == 0x100) {
-        CHECK(bus->irq_depth == 1 && bus->bus_control == 17);
+        CHECK(s->irq_depth == 1 && bus->bus_control == 17);
         if (scenario == HostBoundary) {
             s->instructions_left = 0;
             s->pc = 0x101;
@@ -72,7 +72,7 @@ int SnowAotRun(SnowAotState *s, uint32_t budget) {
             bus->timer_pending = 1;
             s->event_next_pc = 0x101;
             CHECK(s->refill(s, SNOW_AOT_INTERRUPT_CHECK) == SNOW_REFILLED);
-            CHECK(s->pc == 0x101 && bus->irq_depth == 1);
+            CHECK(s->pc == 0x101 && s->irq_depth == 1);
         } else {
             s->stack[s->sp & 15] = (uint64_t)99 << 24;
         }
@@ -80,12 +80,12 @@ int SnowAotRun(SnowAotState *s, uint32_t budget) {
         s->event_next_pc = SnowInterruptPop(s);
         return SNOW_RTI;
     } else if (s->pc == 0x200) {
-        CHECK(bus->irq_depth == 2);
+        CHECK(s->irq_depth == 2);
         --s->instructions_left;
         s->event_next_pc = SnowInterruptPop(s);
         return SNOW_RTI;
     } else {
-        CHECK(scenario == Redirect && s->pc == 99 && bus->irq_depth == 0);
+        CHECK(scenario == Redirect && s->pc == 99 && s->irq_depth == 0);
     }
     s->instructions_left = 0;
     return SNOW_AOT_BUDGET;
@@ -109,7 +109,7 @@ int main(void) {
         }
         calls = resumed = 0;
         CHECK(SnowBootRun(&s, &bus, 24) == SNOW_AOT_BUDGET);
-        CHECK(!bus.irq_depth && !s.refill && !s.instructions_left);
+        CHECK(!s.irq_depth && !s.refill && !s.instructions_left);
         CHECK(calls == (scenario == Rep || scenario == EsaiWait ? 1 : scenario == HostBoundary ? 2 : 3));
         CHECK(resumed == (scenario == Nested || scenario == Rep || scenario == EsaiWait));
         if (scenario == HostBoundary) CHECK(s.pc == 0x101 && s.sc == 1);

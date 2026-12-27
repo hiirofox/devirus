@@ -29,7 +29,7 @@ if (basename(input) === 'dispatch.c') {
         // attribute the vector to a previous dispatch in the same run.
         .replaceAll('if (rc != SNOW_REFILLED) return rc;',
             'if (rc != SNOW_REFILLED) { *from_pc = ~0u; return rc; }')
-        .replace(/^dispatch:\r?\n(?=    switch \((state->pc|snow_pc)\))/gm,
+        .replace(/^dispatch:\r?\n(?=(?:    if \([^\n]*return SNOW_HOST_YIELD;\r?\n)?    switch \((state->pc|snow_pc)\))/gm,
             (label, pc) => label + '#if SNOW_PC_HIT_TEST\n    snow_pc_hit_test(' + pc + ', *from_pc);\n#endif\n');
     if (/^dispatch:\r?\n    switch/m.test(source)) throw Error('Unknown dispatch layout: ' + input);
     source = 'extern void snow_pc_hit_test(unsigned, unsigned);\n' + source;

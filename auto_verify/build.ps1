@@ -64,6 +64,9 @@ try {
         if ($LASTEXITCODE) { throw 'auto_verify configure failed' }
     }
     $targets = @('auto_verify')
+    if (!$Published -and (Select-String -LiteralPath $cache -Pattern '^SNOW_PC_HIT_TEST:BOOL=ON$' -Quiet)) {
+        $targets += 'auto_train'
+    }
     if ($StateDiff) { $targets += 'state_diff' }
     cmake --build $build --parallel $Jobs --target $targets
     if ($LASTEXITCODE) { throw 'auto_verify build failed' }
@@ -72,6 +75,7 @@ try {
         if ($LASTEXITCODE) { throw 'auto_verify tests failed' }
     }
     Write-Host "Built $build\auto_verify.exe"
+    if ($targets -contains 'auto_train') { Write-Host "Built $build\auto_train.exe" }
 } finally {
     Pop-Location
 }

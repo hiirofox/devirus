@@ -43,6 +43,8 @@ typedef struct SnowAotState {
     uint32_t rep_cycles_left;
     /* Only installed during a scheduled run. Standalone CPU budgets stay hard. */
     int (*refill)(struct SnowAotState *state, int event);
+    /* Host scheduling only. Never unwind a live native ISR for a soft exit. */
+    uint32_t host_exit_pending, irq_depth;
 } SnowAotState;
 
 uint32_t SnowProgramWord(SnowAotState *state, uint32_t address);
@@ -66,7 +68,7 @@ static inline SnowInstruction SnowFetch(SnowAotState *state, uint32_t pc) {
 }
 
 enum {
-    SNOW_RTI = -102, SNOW_REFILLED = -101, SNOW_REDISPATCH = -100,
+    SNOW_HOST_YIELD = -103, SNOW_RTI = -102, SNOW_REFILLED = -101, SNOW_REDISPATCH = -100,
     SNOW_AOT_BUDGET = 0,
     SNOW_AOT_UNSUPPORTED = 1,
     SNOW_AOT_UNMAPPED = 2,

@@ -11,6 +11,7 @@ extern const size_t snow_firmware_word_count;
 
 #define VIRUS_RING_CAPACITY 16384u
 #define VIRUS_RING_MASK (VIRUS_RING_CAPACITY - 1u)
+#define VIRUS_LOOKAHEAD_FRAMES 32u
 #define VIRUS_MAX_INIT_INSTRUCTIONS UINT64_C(400000000)
 #define VIRUS_MAX_AUDIO_INSTRUCTIONS UINT64_C(4000000000)
 
@@ -35,6 +36,7 @@ struct VirusInstance {
     int32_t pending_input_right;
     uint32_t last_pctl;
     uint32_t run_slice, run_frames;
+    uint32_t extra_slots;
     uint64_t run_start, run_limit;
 
     int32_t *input_left;
@@ -140,18 +142,29 @@ static void tick_slot(VirusInstance *instance) {
         instance->output2_left[write & VIRUS_RING_MASK] = instance->pending_left2;
         instance->output2_right[write & VIRUS_RING_MASK] = (int32_t)(int32_t)(slot1.words[0] << 8) >> 8;
         instance->output_write = write + 1;
+        if (instance->booted && ring_count(write + 1, instance->output_read) >= instance->run_frames)
+            instance->state.host_exit_pending = 1;
         if (instance->host.used || instance->host.midi_count)
             VirusHostPump(&instance->host, instance, write_hdi, instance->bus.host_rx_count, 1);
     }
     instance->slot_phase = slot0.tx_slot;
 }
 
+// The next normal page/indirect dispatch is the soft exit. Bound overshoot
+// even when firmware stops transmitting or stays in an interrupt indefinitely.
+static int stop_at_slot(const VirusInstance *v) {
+    uint32_t queued = ring_count(v->output_write, v->output_read);
+    if (queued < v->run_frames) return 0;
+    return !v->booted || queued >= VIRUS_RING_CAPACITY ||
+        queued - v->run_frames >= VIRUS_LOOKAHEAD_FRAMES ||
+        v->extra_slots >= 2u * VIRUS_LOOKAHEAD_FRAMES;
+}
+
 // An ESAI poll can stop at a DMA/timer boundary *inside* the slot.
 // Preserve the host service point without returning through PC dispatch.
 static int sync_wait(void *context) {
     VirusInstance *v = context;
-    if (ring_count(v->output_write, v->output_read) >= v->run_frames ||
-        v->bus.pll_control != v->last_pctl) return 0;
+    if (stop_at_slot(v) || v->bus.pll_control != v->last_pctl) return 0;
     drain_host(v);
     return 1;
 }
@@ -160,12 +173,13 @@ static int sync_wait(void *context) {
 // completed slice here, leaving the final partial slice to advance().
 static uint32_t extend_slot(void *context) {
     VirusInstance *v = context;
-    if (ring_count(v->output_write, v->output_read) >= v->run_frames ||
+    if (stop_at_slot(v) ||
         v->instructions + v->run_slice - v->run_start > v->run_limit ||
         v->bus.pll_control != v->last_pctl) return 0;
     v->instructions += v->run_slice;
     drain_host(v);
     while (v->instructions >= v->next_slot_instruction) {
+        if (v->state.host_exit_pending) ++v->extra_slots;
         tick_slot(v);
         v->next_slot_instruction += v->cycles_per_slot;
     }
@@ -179,6 +193,7 @@ static int advance(VirusInstance *instance, uint32_t frames, uint64_t max_instru
     instance->run_start = start_instructions;
     instance->run_limit = max_instructions;
     instance->run_frames = frames;
+    instance->extra_slots = 0;
     instance->bus.slot_context = instance;
     instance->bus.extend_slot = extend_slot;
     instance->bus.sync_wait = sync_wait;
@@ -192,6 +207,7 @@ static int advance(VirusInstance *instance, uint32_t frames, uint64_t max_instru
         if (!slice) slice = 1;
         instance->run_slice = slice;
         int status = SnowBootRun(&instance->state, &instance->bus, slice);
+        instance->state.host_exit_pending = 0;
         uint64_t executed = instance->run_slice - instance->state.instructions_left;
         instance->instructions += executed;
         drain_host(instance);
@@ -397,6 +413,9 @@ int VirusProcessBlock(VirusInstance *instance, float *left, float *right, uint32
         }
         if (done == frames) break;
         uint32_t needed = frames - done;
+        // Reserve tail space even when the caller requests the whole ring.
+        if (needed > VIRUS_RING_CAPACITY - VIRUS_LOOKAHEAD_FRAMES)
+            needed = VIRUS_RING_CAPACITY - VIRUS_LOOKAHEAD_FRAMES;
         for (uint32_t i = 0; i < needed; i++) {
             uint32_t write = instance->input_write & VIRUS_RING_MASK;
             instance->input_left[write] = 0;

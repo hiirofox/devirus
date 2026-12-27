@@ -30,7 +30,7 @@ const pruned = { cases: 0, labels: 0, jumps: 0 };
 const totalHits = pcHits ? [...pcHits.values()].reduce((sum, count) => sum + count, 0) : 0;
 const hotEnough = (pc, fraction) => !pcHits || (pcHits.get(pc) ?? 0) >= totalHits * fraction;
 const cfgFile = join(dirname(input), 'cfg.json');
-const cfg = (useBlocks || track) && existsSync(cfgFile) ? JSON.parse(readFileSync(cfgFile, 'utf8')) : undefined;
+const cfg = existsSync(cfgFile) ? JSON.parse(readFileSync(cfgFile, 'utf8')) : undefined;
 const leaders = new Set(cfg?.blocks.map(block => block.entry));
 const instructions = new Map(cfg?.instructions.map(i => [i.pc, i]));
 const predecessors = new Map();
@@ -280,7 +280,7 @@ function addLoopPaths(paths, isHot) {
         const code = empty ? '' : ram ? ram.setup + '    if (snow_ram) {\n' + ram.banks +
             loop(ram) + '    } else {\n' + loop() + '    }\n' : loop();
         entry.code = entry.code.replace(/^(pc\d+: \{\n)/, '$1' +
-            `    if ((state->sr & 0x8000u) && state->la == ${last}u && state->lc > 1u${mode}) {\n` +
+            `    if ((int32_t)state->instructions_left > 0 && (state->sr & 0x8000u) && state->la == ${last}u && state->lc > 1u${mode}) {\n` +
             '        const uint32_t snow_top = state->sp & 15u;\n' +
             `        if (snow_top >= 2u && state->sc >= 2u && (state->stack[snow_top] >> 24) == ${first}u) {\n` +
             `            uint32_t snow_iterations = state->instructions_left / ${length}u;\n` +
@@ -529,8 +529,25 @@ for (const [page, entries] of pages) {
     // The ABI allocates the state and each backing memory separately.
     // The external P/X/Y aliases remain aliases of one another.
     const stateParam = useBlocks ? 'SnowAotState *restrict state' : 'SnowAotState *state';
+    // Only defer along a strictly increasing, same-page fallthrough. This
+    // bounds the debt to one page even for arbitrary dispatch entry PCs.
+    // Keep control transfers, loop tails, REP, mutable fetch and potentially
+    // peripheral effective addresses synchronous. Decide from unoptimized
+    // code so the reference and batched engines use identical boundaries.
+    if (!localState) for (const e of entries) {
+        const i = instructions.get(e.pc);
+        if (i?.flow !== 'next' || i.patches || i.successors.length !== 1 ||
+            i.successors[0] !== e.pc + i.length || (i.successors[0] >>> shift) !== page ||
+            !instructionBody.test(e.rawCode) ||
+            /\b(?:SnowChargeRep|SnowMemoryEa(?:Linear)?|SnowStoreAccumulatorPostincrement|SnowFetch|SnowEndDo)\b|state->(?:event_|mmio_|rep_cycles_left)|goto dispatch/.test(e.rawCode) ||
+            (e.rawCode.match(/\bgoto pc/g) ?? []).length !== 1 ||
+            !e.rawCode.trimEnd().endsWith('    goto pc' + i.successors[0] + ';\n}')) continue;
+        e.code = e.code.replace('    if (state->instructions_left == 0) goto suspend;\n', '');
+    }
     const paths = pagePaths(entries, graphCode, dispatchHits, pruned);
-    let body = graphSelector + 'dispatch:\n    switch (state->pc) {\n'
+    let body = graphSelector + 'dispatch:\n'
+        + '    if (__builtin_expect(state->host_exit_pending && !state->irq_depth, 0)) return SNOW_HOST_YIELD;\n'
+        + '    switch (state->pc) {\n'
         + paths.cases
         + '    default: return SNOW_AOT_UNMAPPED;\n    }\n'
         + paths.code + source.slice(end, tail);
@@ -538,10 +555,11 @@ for (const [page, entries] of pages) {
     // and graph segments already preflight their full cost. Refill before
     // fetching a mutable word: a DMA completion may change its opcode.
     if (!localState) {
-        const refill = '    if (__builtin_expect(!state->instructions_left, 0)) {\n' +
+        const refill = '    if (__builtin_expect((int32_t)state->instructions_left <= 0, 0)) {\n' +
             '        int rc = SnowRefillCpu(state);\n' +
             '        if (rc != SNOW_REFILLED) return rc;\n    }';
-        body = body.replaceAll('    if (state->instructions_left == 0) goto suspend;', refill)
+        body = body.replace(/state->instructions_left >= (\d+)u/g, '(int32_t)state->instructions_left >= $1')
+            .replaceAll('    if (state->instructions_left == 0) goto suspend;', refill)
             .replaceAll('    if (!state->instructions_left) goto suspend;', refill)
             .replace(/^    switch \(SnowFetch\(/gm, refill + '\n    switch (SnowFetch(');
     }
@@ -563,7 +581,12 @@ for (const [page, entries] of pages) {
     if (hotUnits.has(page)) hotUnits.set(page, hotUnits.get(page) + code);
     else units[index] += code;
 }
-dispatch += 'int SnowRefillCpu(SnowAotState *state) { return state->refill ? state->refill(state, 0) : SNOW_AOT_BUDGET; }\n';
+// Pay already retired instructions through the existing REP timing path.
+// Never pass a wrapped counter to settle_cpu or accept an IRQ mid-charge.
+dispatch += 'int SnowRefillCpu(SnowAotState *state) {\n' +
+    '    state->rep_cycles_left += 0u - state->instructions_left;\n' +
+    '    state->instructions_left = 0;\n' +
+    '    return state->refill ? state->refill(state, 0) : SNOW_AOT_BUDGET;\n}\n';
 dispatch += table + '};\nint SnowAotRun(SnowAotState *state, uint32_t budget) {\n'
     + '    if (!SnowBeginRun(state, budget)) return SNOW_AOT_BUDGET;\n'
     + '    for (;;) {\n        uint32_t page = state->pc >> ' + shift + ';\n'

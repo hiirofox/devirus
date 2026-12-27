@@ -585,10 +585,10 @@ static int service_cpu(SnowAotState *state, int event) {
         // plan_slice pushed a live vector. Bound host stack use even if
         // firmware unmasks an IRQ recursively. Unwind to the outer driver
         // with the already pushed DSP frame intact on overflow.
-        if (bus->irq_depth >= 4) return SNOW_AOT_BUDGET;
-        ++bus->irq_depth;
+        if (state->irq_depth >= 4) return SNOW_AOT_BUDGET;
+        ++state->irq_depth;
         int status = SnowAotRun(state, bus->cpu_slice);
-        --bus->irq_depth;
+        --state->irq_depth;
         if (status != SNOW_RTI) return status;
         settle_cpu(state, bus);
         bus->cpu_slice = state->instructions_left = 0;
@@ -616,6 +616,9 @@ int SnowBootRun(SnowAotState *state, SnowBootBus *bus, uint32_t budget) {
         budget = bus->cpu_budget;
         uint32_t idle = bus->cpu_slice;
         state->instructions_left = budget;
+        // Keep the unused part of this audio slot for the next ABI call.
+        // A normal budget return with time remaining would immediately retry.
+        if (result == SNOW_HOST_YIELD) return SNOW_AOT_BUDGET;
         if (result == SNOW_AOT_BUDGET && budget) continue;
         // Standalone/foreign CPU backends may still yield a raw event.
         if (result == SNOW_RTI) result = SNOW_AOT_INTERRUPT_CHECK;

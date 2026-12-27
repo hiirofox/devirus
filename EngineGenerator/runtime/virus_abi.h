@@ -57,7 +57,9 @@ void VirusClose(VirusInstance *instance);
 
 /* Renders `frames` stereo frames into left/right. Both pointers must be
  * non-NULL and `frames` must not exceed max_block_frames. Audio input is
- * silent; the firmware's DSP sees zero ADC samples. */
+ * silent; the firmware's DSP sees zero ADC samples. The native engine may
+ * retain up to four extra frames to yield at a DSP dispatch boundary.
+ * Later MIDI/parameter updates cannot change already rendered samples. */
 int VirusProcessBlock(VirusInstance *instance, float *left, float *right, uint32_t frames);
 
 /* Queues MIDI bytes in order for the next available DSP audio frame.
