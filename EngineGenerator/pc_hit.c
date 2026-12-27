@@ -12,26 +12,33 @@ static atomic_bool dirty;
 static HANDLE stop, worker, mutex;
 
 #define GRAPH SNOW_PC_DIR L"/jump_graph.txt"
-typedef struct Edge { uint64_t key; struct Edge *next; } Edge;
+typedef struct Edge {
+    uint64_t key, disk, snapshot;
+    _Atomic uint64_t pending;
+    struct Edge *next;
+} Edge;
 static Edge *edges[65536];
 static size_t count;
 static SRWLOCK guard = SRWLOCK_INIT;
-static _Thread_local uint64_t recent[4096];
+static _Thread_local Edge * recent[4096];
 
 static unsigned bucket(uint64_t key) {
     return (unsigned)((key * UINT64_C(11400714819323198485)) >> 48);
 }
 
-static int insert(uint64_t key) {
+static Edge *insert(uint64_t key) {
     Edge **head = &edges[bucket(key)];
     for (Edge *e = *head; e; e = e->next)
-        if (e->key == key) return 0;
+        if (e->key == key) return e;
     Edge *e = malloc(sizeof *e);
-    if (!e) return -1;
-    *e = (Edge){key, *head};
+    if (!e) return NULL;
+    e->key = key;
+    e->disk = 0;
+    e->next = *head;
+    atomic_init(&e->pending, 0);
     *head = e;
     ++count;
-    return 1;
+    return e;
 }
 
 void snow_pc_hit_test(uint32_t pc, uint32_t from_pc) {
@@ -44,53 +51,75 @@ void snow_pc_hit_test(uint32_t pc, uint32_t from_pc) {
     }
     if (from_pc >= LIMIT) return; // No known predecessor on a fresh SnowAotRun.
     uint64_t key = (uint64_t)from_pc * LIMIT + pc;
-    uint64_t *cached = &recent[bucket(key) & 4095];
-    if (*cached == key + 1) return;
-    AcquireSRWLockExclusive(&guard);
-    int added = insert(key);
-    ReleaseSRWLockExclusive(&guard);
-    if (added < 0) { fprintf(stderr, "Cannot allocate PC edge\n"); return; }
-    *cached = key + 1;
-    if (added) atomic_store(&dirty, 1);
+    Edge **cached = &recent[bucket(key) & 4095];
+    Edge *e = *cached;
+    if (!e || e->key != key) {
+        AcquireSRWLockExclusive(&guard);
+        *cached = e = insert(key);
+        ReleaseSRWLockExclusive(&guard);
+        if (!e) { fprintf(stderr, "Cannot allocate PC edge\n"); return; }
+    }
+    if (!atomic_fetch_add_explicit(&e->pending, 1, memory_order_relaxed))
+        atomic_store(&dirty, 1);
 }
 
 static int compare(const void *a, const void *b) {
-    uint64_t x = *(const uint64_t *)a, y = *(const uint64_t *)b;
+    uint64_t x = (*(Edge *const *)a)->key, y = (*(Edge *const *)b)->key;
     return (x > y) - (x < y);
 }
 
 static int merge_graph(void) {
     FILE *in = _wfopen(GRAPH, L"rb");
+    if (!in && errno != ENOENT) return 0;
+    AcquireSRWLockExclusive(&guard);
+    for (unsigned i = 0; i < 65536; ++i)
+        for (Edge *e = edges[i]; e; e = e->next) e->disk = 0;
+    int ok = 1;
     if (in) {
-        unsigned from, to;
-        int rc;
-        while ((rc = fscanf(in, "%u -> %u", &from, &to)) == 2 && from < LIMIT && to < LIMIT) {
-            AcquireSRWLockExclusive(&guard);
-            int added = insert((uint64_t)from * LIMIT + to);
-            ReleaseSRWLockExclusive(&guard);
-            if (added < 0) break;
+        char line[128], extra;
+        while (fgets(line, sizeof line, in)) {
+            unsigned from, to;
+            unsigned long long total = 0;
+            int fields = sscanf(line, "%u -> %u : %llu %c", &from, &to, &total, &extra);
+            // Legacy rows record presence only, with no historical count.
+            if ((fields != 3 && sscanf(line, "%u -> %u %c", &from, &to, &extra) != 2)
+                || from >= LIMIT || to >= LIMIT) { ok = 0; break; }
+            Edge *e = insert((uint64_t)from * LIMIT + to);
+            if (!e) { ok = 0; break; }
+            e->disk += total;
         }
-        int valid = rc == EOF && !ferror(in);
+        if (ferror(in)) ok = 0;
         fclose(in);
-        if (!valid) return 0;
-    } else if (errno != ENOENT) return 0;
-    AcquireSRWLockShared(&guard);
+    }
     size_t n = 0;
-    uint64_t *keys = malloc((count + 1) * sizeof *keys);
-    if (keys)
+    Edge **rows = ok ? malloc((count + 1) * sizeof *rows) : NULL;
+    if (rows)
         for (unsigned i = 0; i < 65536; ++i)
-            for (Edge *e = edges[i]; e; e = e->next) keys[n++] = e->key;
-    ReleaseSRWLockShared(&guard);
-    if (!keys) return 0;
-    qsort(keys, n, sizeof *keys, compare);
+            for (Edge *e = edges[i]; e; e = e->next) {
+                rows[n++] = e;
+                e->snapshot = atomic_load(&e->pending);
+            }
+    ReleaseSRWLockExclusive(&guard);
+    if (!rows) return 0;
+    qsort(rows, n, sizeof *rows, compare);
     FILE *out = _wfopen(GRAPH L".tmp", L"wb");
-    if (!out) { free(keys); return 0; }
-    for (size_t i = 0; i < n; ++i)
-        fprintf(out, "%u -> %u\n", (unsigned)(keys[i] / LIMIT), (unsigned)(keys[i] % LIMIT));
-    free(keys);
-    int ok = !ferror(out);
-    return fclose(out) == 0 && ok &&
+    if (!out) { free(rows); return 0; }
+    for (size_t i = 0; i < n; ++i) {
+        Edge *e = rows[i];
+        fprintf(out, "%u -> %u : %llu\n", (unsigned)(e->key / LIMIT),
+                (unsigned)(e->key % LIMIT), (unsigned long long)(e->disk + e->snapshot));
+    }
+    ok = !ferror(out);
+    ok = fclose(out) == 0 && ok &&
         MoveFileExW(GRAPH L".tmp", GRAPH, MOVEFILE_REPLACE_EXISTING);
+    // Acknowledge only committed increments. Keep concurrent hits for next flush.
+    if (ok) for (size_t i = 0; i < n; ++i) {
+        Edge *e = rows[i];
+        if (atomic_fetch_sub(&e->pending, e->snapshot) != e->snapshot)
+            atomic_store(&dirty, 1);
+    }
+    free(rows);
+    return ok;
 }
 
 // The named mutex serializes read/merge/replace across both tools.
