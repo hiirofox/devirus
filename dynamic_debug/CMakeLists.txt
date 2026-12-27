@@ -1,5 +1,6 @@
 cmake_minimum_required(VERSION 3.20)
 project(devirus_dynamic_debug LANGUAGES C)
+include(../EngineGenerator/pc_hit.cmake)
 if(NOT WIN32)
     message(FATAL_ERROR "dynamic_debug reuses the Windows mintest frontend")
 endif()
@@ -23,6 +24,7 @@ endforeach()
 add_library(snow_debug_engine STATIC ${sources}
     "${SNOW_ENGINE}/dsp_runtime.c" "${SNOW_ENGINE}/esai.c" "${SNOW_ENGINE}/params.c"
     boot_probe.c runtime_debug.c trace.c)
+snow_pc_hits(snow_debug_engine)
 target_compile_definitions(snow_debug_engine PRIVATE SNOW_DEBUG_TRACE)
 target_compile_features(snow_debug_engine PUBLIC c_std_11)
 target_include_directories(snow_debug_engine PUBLIC "${SNOW_ENGINE}" PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}")

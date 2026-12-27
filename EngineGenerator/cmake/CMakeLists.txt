@@ -12,6 +12,7 @@ if(NOT WIN32)
 endif()
 
 option(SNOW_INSTRUMENT "Build with LLVM IR instrumentation" OFF)
+option(SNOW_THINLTO "Experimental LLVM bitcode archive (requires compatible linker)" OFF)
 set(SNOW_PROFILE "" CACHE FILEPATH "LLVM profile produced from these sources")
 set(SNOW_OPT_LEVEL 3 CACHE STRING "Clang Release optimization level")
 if(CMAKE_C_COMPILER_ID MATCHES "Clang")
@@ -24,6 +25,12 @@ target_compile_options(virus_abi PRIVATE
    	 "$<$<CONFIG:Release>:${clang_prefix}-O${SNOW_OPT_LEVEL};${clang_prefix}-ffast-math;${clang_prefix}-march=native>"
 	)
 
+    if(SNOW_THINLTO)
+        target_compile_options(virus_abi PRIVATE "${clang_prefix}-flto=thin")
+        if(NOT CMAKE_C_COMPILER_FRONTEND_VARIANT STREQUAL "MSVC")
+            target_link_options(virus_abi INTERFACE -flto=thin)
+        endif()
+    endif()
     if(SNOW_INSTRUMENT AND SNOW_PROFILE)
         message(FATAL_ERROR "Select either instrumentation or profile use")
     elseif(SNOW_INSTRUMENT)

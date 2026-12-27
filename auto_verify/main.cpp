@@ -366,7 +366,13 @@ void progress(bool final) {
     std::cout << "\n";
   std::cout.flush();
 }
+#if SNOW_PC_HIT_TEST
+extern "C" void snow_pc_hit_start(void);
+#endif
 int main(int argc, char **argv) try {
+#if SNOW_PC_HIT_TEST
+  snow_pc_hit_start();
+#endif
   if (argc >= 3 && std::string_view(argv[1]) == "--check")
     return check(argc, argv);
   if (argc == 3 && std::string_view(argv[1]) == "--replay")

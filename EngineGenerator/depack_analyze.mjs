@@ -79,13 +79,20 @@ function profileLayout() {
     }
     const ranked = [...pages].sort((a, b) => b[1] - a[1]);
 
+    // Preserve the guest hot set, then add expensive pages that guest
+    // instruction counts miss. Input is a snapshot, never a build-directory
+    // dependency. Only pages actually reached in this train run qualify.
+    const hostProfile = JSON.parse(readFileSync(join(root, 'host_pages.json'), 'utf8'));
     const selected = ranked.slice(0, hotPages.length).map(([page]) => page);
+    for (const [page, percent] of hostProfile.pages) {
+        if (pages.has(page) && percent >= 1.5 && !selected.includes(page)) selected.push(page);
+    }
 
     prepare('release', 'release', selected, hits, smc);
     copyFileSync(smc, join(work, 'release', 'smc-profile.json'));
     prepare('reference', 'reference', hotPages, undefined, smc);
     build('reference', 'reference', 'snow_verify');
-    writeFileSync(join(work, 'release', 'hotness.json'), JSON.stringify({ selected, pages: ranked }, null, 2) + '\n');
+    writeFileSync(join(work, 'release', 'hotness.json'), JSON.stringify({ selected, pages: ranked, hostProfile }, null, 2) + '\n');
 }
 
 function validate(candidate) {

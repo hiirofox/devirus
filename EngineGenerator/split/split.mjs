@@ -1,11 +1,12 @@
 import { existsSync, readFileSync, mkdirSync, writeFileSync } from 'node:fs';
 import { dirname, join } from 'node:path';
-import { lowerRegion, planLoopRam, regionHelpers } from './regions.mjs';
+import { lowerRegion, planLoopRam, linearRegion, regionHelpers } from './regions.mjs';
 import { deferNzue, keepsDeferredNzue, nzue, pendingNzue, publishNzue } from './ccr.mjs';
 import { readGuestProfile } from './guest_profile.mjs';
 import { emitGraph, graphHelpers, planGraphs } from './graphs.mjs';
 import { graphRamHelpers } from './graph_ram.mjs';
 import { nativeValueHelpers } from './native_values.mjs';
+import { lowerMacWidths } from './widths.mjs';
 
 const [, , input, output, count, ...options] = process.argv;
 const useBlocks = options.includes('--blocks');
@@ -47,7 +48,8 @@ const start = source.search(/^pc\d+: \{/m);
 const end = source.indexOf('suspend: return 0;', start);
 const tail = source.indexOf('uint32_t SnowAotRunInterruptTarget', end);
 if (!(guard > 0 && guard < run && run < start && start < end && end < tail)) throw Error('Unexpected SnowAotRun layout');
-const common = source.slice(0, guard) + 'enum { SNOW_CONTINUE = -100 };\n' +
+const common = (useBlocks ? '#define SNOW_FIXED_ABI_MEMORY 1\n' : '') +
+    source.slice(0, guard) + 'enum { SNOW_CONTINUE = -100 };\n' +
     (track ? 'extern int snow_new_fetch; extern void SnowTrainFetch(SnowAotState *, uint32_t, uint32_t);\nextern uint64_t snow_hits[1u << 20];\nextern uint64_t snow_edge_hits[], snow_opcode_hits[];\n' : '');
 const body = source.slice(start, end);
 const blocks = [...body.matchAll(/^pc(\d+): \{/gm)];
@@ -74,6 +76,7 @@ const graphLayouts = [];
 let residentBlocks = 0;
 let residentLoops = 0;
 let ramLoops = 0;
+let linearBlocks = 0;
 let deferredCcrBlocks = 0;
 let elidedCcrUpdates = 0;
 let deferredCcrLoops = 0;
@@ -127,19 +130,25 @@ function addBlockPaths(entries, isHot) {
             const pure = span.every(({ body }) => body.includes('/* snow-ccr-linear */') &&
                 !/\bSnow\w+\(|\breturn\b|\bgoto\b/.test(body.replace(modeCheck, '')));
             const original = span.map(entry => entry.body);
-            const resident = isHot && hotEnough(span[0].pc, 0.00001) ? lowerRegion(span, original) : undefined;
+            const resident = isHot && hotEnough(span[0].pc, 0.000006) ? lowerRegion(span, original) : undefined;
             const defer = resident && original.filter(body => body.includes('snow-nzue-result')).length >= 2 &&
                 original.every(keepsDeferredNzue);
             const { bodies, needsModeGuard } = defer ? { bodies: original.map(deferNzue) } :
                 pure ? optimizeCcr(span) : { bodies: original };
             const region = bodies === original ? resident : resident && lowerRegion(span, bodies);
+            const linear = linearRegion(region);
+            if (linear) {
+                ++linearBlocks;
+                region.emitPreflight = linear.preflight;
+            }
             const commit = (defer ? publishNzue(region) : '') + (region?.commit ?? '');
             if (region) residentBlocks++;
             if (defer) deferredCcrBlocks++;
             const code = emitBatch(span, bodies,
                 index => `${commit}state->instructions_left += ${length - index - 1}u; `,
                 region, index => `${commit}state->instructions_left += ${length - index}u; `);
-            const mode = needsModeGuard ? ' && !(state->sr & 0x126000u)' : '';
+            const mode = (needsModeGuard ? ' && !(state->sr & 0x126000u)' : '') +
+                (linear ? ' && ' + linear.guard : '');
             const first = span[0].entry;
             first.code = first.code.replace(/^(pc\d+: \{\n)/, '$1' +
                 `    if (state->instructions_left >= ${length}u${mode}) {\n` +
@@ -162,7 +171,7 @@ function addBlockPaths(entries, isHot) {
             flush();
             continue;
         }
-        if (span.length === 8 || (span.length && (span.at(-1).next !== pc || (isHot && leaders.has(pc))))) flush();
+        if (span.length === (isHot ? 12 : 8) || (span.length && (span.at(-1).next !== pc || (isHot && leaders.has(pc))))) flush();
         span.push({ entry, pc, body: m[1], next: Number(m[2]) });
     }
     flush();
@@ -199,7 +208,7 @@ function collectLoopPaths(entries) {
             if (first > end.entry.pc) continue;
             const span = [];
             let pc = first;
-            while (pc < end.entry.pc && span.length < 12 && linear.has(pc)) {
+            while (pc < end.entry.pc && span.length < 20 && linear.has(pc)) {
                 const op = linear.get(pc);
                 if (op.next <= pc) break;
                 span.push({ pc, ...op });
@@ -236,7 +245,7 @@ function addLoopPaths(paths, isHot) {
             .map(body => body.replaceAll(modeCheck, ''));
         const mode = span.some(({ body }) => body.includes(modeCheck)) ? ' && !(state->sr & 0x126000u)' : '';
         const region = resident ? lowerRegion(span, bodies) : undefined;
-        const ram = region && hotEnough(first, 0.0005) ? planLoopRam(region) : undefined;
+        const ram = region && hotEnough(first, 0.00005) ? planLoopRam(region) : undefined;
         if (region) residentLoops++;
         if (ram) ramLoops++;
         const commit = (defer ? publishNzue(region) : '') + (region?.commit ?? '');
@@ -321,14 +330,32 @@ const blocked = useBlocks
 const runtime = readFileSync(join(dirname(input), 'dsp_runtime.c'), 'utf8');
 const helpers = /^(int|void|uint32_t|uint64_t) (\*?)(Snow\w+)\(/gm;
 const aliases = [...new Set([...runtime.matchAll(helpers)].map(m => m[3]))].map(name => '#define ' + name + ' hot_' + name + '\n').join('');
+// Work in left-aligned 56-bit form. The signed prefix includes the two
+// normalization bits. E is clear exactly when that prefix is in [-2,1].
+const widthHelpers = `
+static inline __attribute__((always_inline)) uint32_t snow_result_flags(uint32_t sr, uint64_t acc) {
+    const uint64_t aligned = acc << 8;
+    const unsigned shift = 54u + ((sr >> 10) & 1u) - ((sr >> 11) & 1u);
+    const int32_t prefix = (int32_t)((int64_t)aligned >> shift);
+    return (aligned == 0 ? 4u : 0u) | (uint32_t)((aligned >> 60) & 8u) |
+        ((((unsigned)prefix + 1u) & 2u) ? 0u : 16u) |
+        ((unsigned)(prefix + 2) > 3u ? 32u : 0u);
+}
+`;
+let foldedFlags = 0;
+let alignedMacs = 0;
+function foldFlags(text) {
+    return text.replace(nzue, block => {
+        const id = block.match(/snow-nzue-result accout_(\w+) /)?.[1];
+        if (!id || !block.includes(`newsr_${id} |= 16u;`) ||
+            !block.includes(`newsr_${id} |= 32u;`)) return block;
+        ++foldedFlags;
+        return `    newsr_${id} |= snow_result_flags(newsr_${id}, accout_${id});\n`;
+    });
+}
 const loopCcr = `
 static inline uint32_t snow_nzue_value(uint32_t sr, uint64_t acc) {
-    const int64_t signed_acc = (int64_t)(acc << 8) >> 8;
-    const unsigned fraction = 47u + ((sr >> 10) & 1u) - ((sr >> 11) & 1u);
-    const uint64_t pair = (acc >> (fraction - 1u)) & 3u;
-    return (sr & ~0x3cu) | (acc == 0 ? 4u : 0u) | (signed_acc < 0 ? 8u : 0u) |
-        ((((pair + 1u) & 3u) < 2u) ? 16u : 0u) |
-        ((uint64_t)((signed_acc >> fraction) + 1) > 1 ? 32u : 0u);
+    return (sr & ~0x3cu) | snow_result_flags(sr, acc);
 }
 
 static inline void snow_write_nzue(SnowAotState *state, uint64_t acc) {
@@ -404,8 +431,8 @@ static inline __attribute__((always_inline)) int SnowTryRepMemoryEa(
     return 1;
 }
 `;
-const inline = (useBlocks ? '#define SNOW_FIXED_ABI_MEMORY 1\n' : '') +
-    aliases + runtime.replace(helpers, 'static inline __attribute__((always_inline)) $&') + '\n';
+const inline = aliases + runtime.replace(helpers, 'static inline __attribute__((always_inline)) $&') +
+    (useBlocks ? widthHelpers : '') + '\n';
 const units = Array.from({ length: Number(count) }, () => common + inline + blocked);
 const tailDeclarations = [...tailTargets].map(page => `int snow_page_${page}(SnowAotState *state);\n`).join('');
 const hotUnits = new Map(hotPages.map(page => [page, common + tailDeclarations + inline + blocked +
@@ -474,6 +501,10 @@ for (const [page, entries] of pages) {
                 `do { state->pc = snow_pc; state->instructions_left = snow_budget; return ${result}; } while (0);`);
         body = '    uint32_t snow_pc = state->pc;\n    uint32_t snow_budget = state->instructions_left;\n' + body;
     }
+    if (useBlocks) {
+        body = foldFlags(body);
+        body = lowerMacWidths(body, () => ++alignedMacs);
+    }
     const code = 'int ' + fn + '(' + stateParam + ') {\n' + body;
     if (hotUnits.has(page)) hotUnits.set(page, hotUnits.get(page) + code);
     else units[index] += code;
@@ -495,4 +526,5 @@ const files = ['dispatch.c', 'snow_firmware.c', ...[...hotUnits.keys()].map(page
 writeFileSync(join(output, 'sources.cmake'), 'set(snow_sources\n    ' + files.join('\n    ') + '\n)\n');
 writeFileSync(join(output, 'layout.json'),
     JSON.stringify({ hotPages, blockLengths, localState, loopLengths, elidedCcrUpdates, deferredCcrLoops,
-        residentBlocks, residentLoops, ramLoops, deferredCcrBlocks, graphs: graphLayouts }, null, 2) + '\n');
+        residentBlocks, residentLoops, ramLoops, linearBlocks, deferredCcrBlocks, foldedFlags, alignedMacs,
+        graphs: graphLayouts }, null, 2) + '\n');

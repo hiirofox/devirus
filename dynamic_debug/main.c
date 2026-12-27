@@ -195,7 +195,13 @@ static int open_default_recording(void) {
     return 1;
 }
 
+#if SNOW_PC_HIT_TEST
+void snow_pc_hit_start(void);
+#endif
 int main(int argc, char **argv) {
+#if SNOW_PC_HIT_TEST
+    snow_pc_hit_start();
+#endif
     if (argc == 3 && (!strcmp(argv[1], "--replay") || !strcmp(argv[1], "--regression"))) {
         FILE *input = fopen(argv[2], "rb");
         if (!input) { perror(argv[2]); return 2; }

@@ -123,6 +123,33 @@ export function emitPreflight(accesses, bail, plannedAccess) {
     }).join('');
 }
 
+// A straight region cannot write M registers (control moves are excluded
+// by lowerInstruction). Prove linear mode once, not at each access. Keep
+// the per-instruction bank/MMIO check and preflight-before-side-effects rule.
+export function linearRegion(region) {
+    if (!region) return;
+    const operands = region.instructions.flatMap(op => op.accesses)
+        .filter(a => a.ea !== undefined && (a.ea >> 3) !== 4);
+    const regs = new Set(operands.map(a => a.ea & 7));
+    if (operands.length <= regs.size || operands.some(a => !steps[a.ea >> 3])) return;
+    const guard = [...regs].map(n => `state->modifiers[${n}] == WORD_MASK`).join(' && ');
+    const preflight = (op, bail) => emitPreflight(op.accesses, bail, ({id, ea, spaces}) => {
+        if (ea === undefined || !steps[ea >> 3]) return;
+        const mode = ea >> 3;
+        const rn = ea & 7;
+        const [step, scale] = steps[mode];
+        const delta = scale ? `${scale < 0 ? '-' : '+'} snow_regs.registers[${24 + rn}]` : `+ (${step})`;
+        const base = `snow_regs.registers[${16 + rn}]`;
+        const next = `((${base} ${delta}) & WORD_MASK)`;
+        const current = `(${base} & WORD_MASK)`;
+        return `    const uint32_t ${id}_next = ${mode === 5 ? current : next};\n` +
+            `    const uint32_t ${id}_addr = ${mode === 5 || mode === 7 ? next : current};\n` +
+            spaces.map((space, i) => `    uint32_t *${id}_cell${i} = find_data_cell(state, ${space}u, ${id}_addr);\n`).join('') +
+            `    if (snow_regs.sr & (COMPATIBILITY | 0x20000u) || ${spaces.map((_, i) => `!${id}_cell${i}`).join(' || ')}) { ${bail} }\n`;
+    });
+    return { guard, preflight };
+}
+
 export function regionState(instructions) {
     const fields = [...new Set(instructions.flatMap(op => [...op.dirty, ...op.eaWrites]))];
     const init = '    SnowAotState snow_regs = { .sr = state->sr,\n' +

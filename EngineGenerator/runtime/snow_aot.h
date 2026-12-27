@@ -48,7 +48,15 @@ uint32_t SnowProgramWord(SnowAotState *state, uint32_t address);
 // Lazy boot initialization and coherence for external X/Y aliases. A zero
 // slot already describes a NOP. Standalone diagnostic callers may omit RAM.
 static inline SnowInstruction SnowFetch(SnowAotState *state, uint32_t pc) {
+#ifdef SNOW_FIXED_ABI_MEMORY
+    // Only generated constant PCs use this path. Read the live word, including
+    // X/Y aliases, even when the decoded slot was populated earlier.
+    uint32_t word = pc < SNOW_PROGRAM_SIZE
+        ? (pc < 0x20000u ? state->p_memory.words[pc] : state->memory[2].words[pc - 0x20000u]) & 0xffffffu
+        : SnowProgramWord(state, pc);
+#else
     uint32_t word = SnowProgramWord(state, pc);
+#endif
     if (!state->program || pc >= SNOW_PROGRAM_SIZE) return SnowDecodeWord(word);
     SnowInstruction *slot = &state->program[pc];
     if ((slot->opc | slot->ope) != word) *slot = SnowDecodeWord(word);
