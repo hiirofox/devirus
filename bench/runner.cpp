@@ -82,7 +82,13 @@ int main() try {
         throw std::runtime_error("invalid command");
       if (rc) {
         std::cerr << "preset=" << preset << " frame=" << frames
-                  << " op=" << event.op << " ABI error=" << rc << '\n';
+                  << " op=" << event.op << " ABI error=" << rc;
+#ifdef BENCH_NATIVE_DIAGNOSTICS
+        VirusDiagnostics diag{};
+        if (rc == VIRUS_ERR_DSP && VirusGetDiagnostics(v.get(), &diag) == VIRUS_OK)
+          std::cerr << " pc=" << diag.pc << " (0x" << std::hex << diag.pc << std::dec << ")";
+#endif
+        std::cerr << '\n';
         return 1;
       }
     }

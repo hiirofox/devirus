@@ -8,6 +8,9 @@ import { readGuestProfile } from './split/guest_profile.mjs';
 
 const root = dirname(fileURLToPath(import.meta.url));
 const work = join(root, 'work');
+const dispatchFile = join(root, '../train_collect/pc_hit.txt');
+const prune = process.env.SNOW_PC_HIT_OPTIM !== '0' && existsSync(dispatchFile) &&
+    readFileSync(dispatchFile, 'utf8').trim().length > 0;
 const [stage = 'all', jobs = process.env.CMAKE_BUILD_PARALLEL_LEVEL || '2', timeout = '1800'] = process.argv.slice(2);
 if (!['prepare', 'reference', 'profile', 'release', 'pgo', 'validate', 'publish', 'all'].includes(stage) ||
     !/^\d+$/.test(jobs) || Number(jobs) < 1 || !/^\d+$/.test(timeout) || Number(timeout) < 1) {
@@ -39,13 +42,14 @@ function prepare(mode, name = mode, pages = hotPages, pcProfile, smc) {
     run(process.execPath, [join(root, 'split/split.mjs'), join(source, 'snow.c'), source, '16',
         ...pages.map(String), ...(mode === 'release' ? ['--blocks'] : []),
         ...(pcProfile ? ['--pc-profile=' + pcProfile] : []),
-        ...(name === 'tracked' ? ['--track'] : [])]);
+        ...(name === 'tracked' ? ['--track'] : [])],
+        mode === 'release' && prune ? {...process.env, SNOW_DISPATCH_PROFILE: dispatchFile} : process.env);
 }
 
 function build(name, mode, target, configure = []) {
     const dir = join(work, 'build-' + name);
     run('cmake', ['-S', join(root, 'train'), '-B', dir, '-G', 'Ninja', '-DCMAKE_BUILD_TYPE=Release',
-        '-DSNOW_ENGINE=' + join(work, mode), ...configure]);
+        '-DSNOW_ENGINE=' + join(work, mode), '-DSNOW_PC_HIT_OPTIM=' + (mode === 'release' && prune ? 'ON' : 'OFF'), ...configure]);
     buildTarget(name, target);
     return dir;
 }

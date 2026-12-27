@@ -1,5 +1,5 @@
 option(SNOW_PC_HIT_TEST "Collect DSP dispatch entry PCs" ON)
-option(SNOW_PC_HIT_OPTIM "Reserved for dispatch entry pruning (inactive)" OFF)
+option(SNOW_PC_HIT_OPTIM "Prune dispatch entries in engines generated with a PC hit profile" OFF)
 function(snow_pc_hits target)
     target_compile_definitions(${target} PUBLIC
         SNOW_PC_HIT_TEST=$<BOOL:${SNOW_PC_HIT_TEST}>

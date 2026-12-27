@@ -7,6 +7,7 @@ import { emitGraph, graphHelpers, planGraphs } from './graphs.mjs';
 import { graphRamHelpers } from './graph_ram.mjs';
 import { nativeValueHelpers } from './native_values.mjs';
 import { lowerMacWidths } from './widths.mjs';
+import { dispatchProfile, pagePaths } from './dispatch_hits.mjs';
 
 const [, , input, output, count, ...options] = process.argv;
 const useBlocks = options.includes('--blocks');
@@ -23,6 +24,9 @@ if (!Number.isSafeInteger(Number(count)) || Number(count) < 1 ||
 }
 const profile = profileOption ? readGuestProfile(profileOption.slice('--pc-profile='.length)) : undefined;
 const pcHits = profile?.hits;
+const dispatchHits = useBlocks && process.env.SNOW_DISPATCH_PROFILE
+    ? dispatchProfile(process.env.SNOW_DISPATCH_PROFILE) : null;
+const pruned = { cases: 0, labels: 0, jumps: 0 };
 const totalHits = pcHits ? [...pcHits.values()].reduce((sum, count) => sum + count, 0) : 0;
 const hotEnough = (pc, fraction) => !pcHits || (pcHits.get(pc) ?? 0) >= totalHits * fraction;
 const cfgFile = join(dirname(input), 'cfg.json');
@@ -487,10 +491,11 @@ for (const [page, entries] of pages) {
     // The ABI allocates the state and each backing memory separately.
     // The external P/X/Y aliases remain aliases of one another.
     const stateParam = useBlocks ? 'SnowAotState *restrict state' : 'SnowAotState *state';
+    const paths = pagePaths(entries, graphCode, dispatchHits, pruned);
     let body = graphSelector + 'dispatch:\n    switch (state->pc) {\n'
-        + entries.map(({pc}) => '    case ' + pc + ': goto pc' + pc + ';\n').join('')
+        + paths.cases
         + '    default: return SNOW_AOT_UNMAPPED;\n    }\n'
-        + entries.map(e => e.code).join('') + graphCode + source.slice(end, tail);
+        + paths.code + source.slice(end, tail);
     if (localState) {
         // Fixed-ABI memory/MMIO helpers leave PC and budget alone. REP also
         // uses the remaining budget to update rep_cycles_left.
@@ -523,8 +528,10 @@ console.log(blocks.length, 'instructions,', pages.size, 'pages,', units.length +
 
 const files = ['dispatch.c', 'snow_firmware.c', ...[...hotUnits.keys()].map(page => 'hot_' + page + '.c'),
     ...units.map((_, index) => 'part_' + index + '.c')];
-writeFileSync(join(output, 'sources.cmake'), 'set(snow_sources\n    ' + files.join('\n    ') + '\n)\n');
+if (dispatchHits) console.log('Dispatch pruning:', dispatchHits.size, 'hits', pruned);
+writeFileSync(join(output, 'sources.cmake'), 'set(snow_sources\n    ' + files.join('\n    ') + '\n)\n' +
+    (dispatchHits ? 'set(SNOW_HAS_DISPATCH_PROFILE ON)\n' : ''));
 writeFileSync(join(output, 'layout.json'),
-    JSON.stringify({ hotPages, blockLengths, localState, loopLengths, elidedCcrUpdates, deferredCcrLoops,
+    JSON.stringify({ hotPages, ...(dispatchHits ? { pruned } : {}), blockLengths, localState, loopLengths, elidedCcrUpdates, deferredCcrLoops,
         residentBlocks, residentLoops, ramLoops, linearBlocks, deferredCcrBlocks, foldedFlags, alignedMacs,
         graphs: graphLayouts }, null, 2) + '\n');

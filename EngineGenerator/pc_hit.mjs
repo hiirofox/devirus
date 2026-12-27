@@ -14,7 +14,7 @@ if (basename(input) === 'dispatch.c') {
     let current;
     // Only transfers which actually re-enter dispatch count. Never update the
     // origin on a direct goto pcNNN, or use the already overwritten state->pc.
-    source = source.replace(/^(?:pc(\d+)(?:_\d+)?: \{|snow_exact_(\d+):;|snow_graph_\w+:;)|do \{ (?=(?:if \(\((?:state->pc|snow_pc) >> \d+\) == \d+u\) goto dispatch;|(?:state->pc|snow_pc) = \d+u; [^\n}]*?(?:SNOW_CONTINUE|musttail)))|\/\* dispatch-from (\d+) \*\//gm,
+    source = source.replace(/^(?:pc(\d+)(?:_\d+)?:(?: \{|(?=\r?\n#endif))|snow_exact_(\d+):;|snow_graph_\w+:;)|do \{ (?=(?:if \(\((?:state->pc|snow_pc) >> \d+\) == \d+u\) goto dispatch;|(?:state->pc|snow_pc) = \d+u; [^\n}]*?(?:SNOW_CONTINUE|musttail)))|\/\* dispatch-from (\d+) \*\//gm,
         (match, pc, retry, graph) => {
             if (graph) return '*from_pc = ' + graph + 'u;';
             if (!match.startsWith('do ')) {
