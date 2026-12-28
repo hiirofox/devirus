@@ -9,6 +9,7 @@ import { readGuestProfile } from './split/guest_profile.mjs';
 const root = dirname(fileURLToPath(import.meta.url));
 const work = join(root, 'work');
 const dispatchFile = join(root, '../train_collect/pc_hit.txt');
+const jumpFile = join(root, '../train_collect/jump_graph.txt');
 const prune = process.env.SNOW_PC_HIT_OPTIM === '1' && existsSync(dispatchFile) &&
     readFileSync(dispatchFile, 'utf8').trim().length > 0;
 const [stage = 'all', jobs = process.env.CMAKE_BUILD_PARALLEL_LEVEL || '2', timeout = '1800'] = process.argv.slice(2);
@@ -43,7 +44,8 @@ function prepare(mode, name = mode, pages = hotPages, pcProfile, smc) {
         ...pages.map(String), ...(mode === 'release' ? ['--blocks'] : []),
         ...(pcProfile ? ['--pc-profile=' + pcProfile] : []),
         ...(name === 'tracked' ? ['--track'] : [])],
-        {...process.env, SNOW_DISPATCH_PROFILE: mode === 'release' && prune ? dispatchFile : ''});
+        {...process.env, SNOW_DISPATCH_PROFILE: mode === 'release' && prune ? dispatchFile : '',
+            SNOW_JUMP_GRAPH: mode === 'release' && existsSync(jumpFile) ? jumpFile : ''});
 }
 
 function build(name, mode, target, configure = []) {

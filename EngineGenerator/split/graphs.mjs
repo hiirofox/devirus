@@ -238,7 +238,8 @@ export function planGraphs(entries, instructions, predecessors, returnPcs, page,
     const options = [];
 
     const loops = [...instructions.values()].filter(i => i.operation === 'do' &&
-        (i.successors[0] >>> 9) === page && (i.loopEnd >>> 9) === page && hotEnough(i.successors[0], 0.00003));
+        allEntries.has(i.successors[0]) && allEntries.has(i.loopEnd) &&
+        (i.successors[0] >>> 9) === (i.loopEnd >>> 9) && hotEnough(i.successors[0], 0.00003));
     for (const i of loops.sort((a, b) => hits(b.successors[0]) - hits(a.successors[0]))) {
         const first = i.successors[0];
         const last = i.loopEnd;
