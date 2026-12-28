@@ -19,12 +19,58 @@ extern uint64_t snow_opcode_hits[];
 extern const uint32_t snow_opcode_pcs[][2];
 extern const uint32_t snow_opcode_count;
 
+typedef struct {
+    uint32_t from, to, kind;
+    size_t next;
+    uint64_t count;
+} Transfer;
+
+static size_t transfer_buckets[1u << 16];
+static Transfer *transfers;
+static size_t transfer_count, transfer_capacity;
+static int transfer_failed;
+
+void SnowTrainTransfer(uint32_t from, uint32_t to, unsigned kind)
+{
+    uint32_t key = (from * UINT32_C(2654435761)) ^ (to * UINT32_C(2246822519)) ^ kind;
+    size_t *head = &transfer_buckets[(key ^ (key >> 16)) & 0xffffu];
+    for (size_t index = *head; index; index = transfers[index - 1].next) {
+        Transfer *edge = &transfers[index - 1];
+        if (edge->from == from && edge->to == to && edge->kind == kind) {
+            ++edge->count;
+            return;
+        }
+    }
+    if (transfer_failed) return;
+    if (transfer_count == transfer_capacity) {
+        if (transfer_capacity > SIZE_MAX / (2 * sizeof(*transfers))) {
+            transfer_failed = 1;
+            return;
+        }
+        size_t capacity = transfer_capacity ? transfer_capacity * 2 : 1024;
+        Transfer *grown = realloc(transfers, capacity * sizeof(*transfers));
+        if (!grown) {
+            transfer_failed = 1;
+            return;
+        }
+        transfers = grown;
+        transfer_capacity = capacity;
+    }
+    transfers[transfer_count++] = (Transfer){ from, to, kind, *head, 1 };
+    *head = transfer_count;
+}
+
 static int dump_hits(void)
 {
+    if (transfer_failed) return VIRUS_ERR_STATE;
     const char *path = getenv("SNOW_HITS");
     FILE *f = path ? fopen(path, "w") : NULL;
     if (!f)
         return VIRUS_ERR_ARGUMENT;
+    if (fputs("profile 2\n", f) == EOF) {
+        fclose(f);
+        return VIRUS_ERR_STATE;
+    }
     for (unsigned pc = 0; pc < (1u << 20); ++pc)
     {
         if (snow_hits[pc] && fprintf(f, "%u %" PRIu64 "\n", pc, snow_hits[pc]) < 0)
@@ -51,6 +97,15 @@ static int dump_hits(void)
             return VIRUS_ERR_STATE;
         }
     }
+    for (size_t i = 0; i < transfer_count; ++i) {
+        const Transfer *edge = &transfers[i];
+        if (fprintf(f, "transfer %" PRIu32 " %" PRIu32 " %" PRIu32 " %" PRIu64 "\n",
+                    edge->from, edge->to, edge->kind, edge->count) < 0) {
+            fclose(f);
+            return VIRUS_ERR_STATE;
+        }
+    }
+    free(transfers);
     return fclose(f) == 0 ? VIRUS_OK : VIRUS_ERR_STATE;
 }
 #endif

@@ -9,6 +9,8 @@ import { nativeValueHelpers } from './native_values.mjs';
 import { lowerMacWidths } from './widths.mjs';
 import { dispatchProfile, pagePaths } from './dispatch_hits.mjs';
 import { jumpLayout } from './jump_layout.mjs';
+import { controlLayout } from './control_layout.mjs';
+import { ccrEffects, planConstantRam } from './dsp_effects.mjs';
 
 const [, , input, output, count, ...options] = process.argv;
 const useBlocks = options.includes('--blocks');
@@ -54,8 +56,11 @@ const end = source.indexOf('suspend: return 0;', start);
 const tail = source.indexOf('uint32_t SnowAotRunInterruptTarget', end);
 if (!(guard > 0 && guard < run && run < start && start < end && end < tail)) throw Error('Unexpected SnowAotRun layout');
 const common = (useBlocks ? '#define SNOW_FIXED_ABI_MEMORY 1\n' : '') +
-    source.slice(0, guard) + 'int SnowRefillCpu(SnowAotState *state);\n' + 'enum { SNOW_CONTINUE = -100 };\n' +
-    (track ? 'extern int snow_new_fetch; extern void SnowTrainFetch(SnowAotState *, uint32_t, uint32_t);\nextern uint64_t snow_hits[1u << 20];\nextern uint64_t snow_edge_hits[], snow_opcode_hits[];\n' : '');
+    source.slice(0, guard) + 'int SnowRefillCpu(SnowAotState *state);\n' +
+    'enum { SNOW_CONTINUE = -100, SNOW_CONTINUE_DIRECT = -101 };\n' +
+    (track ? 'extern int snow_new_fetch; extern void SnowTrainFetch(SnowAotState *, uint32_t, uint32_t);\n' +
+        'void SnowTrainTransfer(uint32_t, uint32_t, unsigned);\nextern uint64_t snow_hits[1u << 20];\n' +
+        'extern uint64_t snow_edge_hits[], snow_opcode_hits[];\n' : '');
 const body = source.slice(start, end);
 const blocks = [...body.matchAll(/^pc(\d+): \{/gm)];
 const labels = new Set(blocks.map(m => Number(m[1])));
@@ -63,11 +68,36 @@ const cases = [...source.slice(run, start).matchAll(/case (\d+): goto pc(\d+);/g
 if (!blocks.length || cases.length !== labels.size || labels.size !== blocks.length ||
     cases.some(m => m[1] !== m[2] || !labels.has(Number(m[1])))) throw Error('Snow PC table mismatch');
 const shift = 9;
-const layout = jumpLayout(useBlocks && !localState && process.env.SNOW_JUMP_GRAPH,
-    labels, hotPageSet, shift);
-const pageOf = pc => layout.owner.get(pc >>> shift);
+const useRegions = useBlocks && !localState && !!cfg;
+const layout = useRegions ? controlLayout(labels, instructions, profile, process.env.SNOW_JUMP_GRAPH, shift, hotPageSet) :
+    jumpLayout(useBlocks && !localState && process.env.SNOW_JUMP_GRAPH, labels, hotPageSet, shift);
+const pageOf = pc => layout.owner.get(useRegions ? Number(pc) : pc >>> shift);
 const direct = new Map();
-const physicalHot = [...new Set(hotPages.map(p => layout.owner.get(p) ?? p))];
+const physicalHot = useRegions ? [...layout.hot] : [...new Set(hotPages.map(p => layout.owner.get(p) ?? p))];
+const hotOwners = new Set(physicalHot);
+const slots = new Map();
+const localSlots = new Map();
+if (useRegions) {
+    for (const pc of labels) {
+        const slot = pc >>> shift;
+        if (!slots.has(slot)) slots.set(slot, []);
+        slots.get(slot).push(pc);
+    }
+    for (const [slot, pcs] of slots) {
+        const page = pageOf(pcs[0]);
+        if (pcs.some(pc => pageOf(pc) !== page)) continue;
+        if (!localSlots.has(page)) localSlots.set(page, []);
+        localSlots.get(page).push(slot);
+    }
+}
+const functionParams = useRegions ? 'SnowAotState *, unsigned' : 'SnowAotState *';
+const handoffArg = useRegions ? ', handoff' : '';
+const dispatchCases = useRegions && dispatchHits ? new Set(dispatchHits) : dispatchHits;
+if (useRegions && dispatchCases) for (const [pc, i] of instructions) {
+    for (const variant of [i, ...(i.patches ?? [])]) for (const target of variant.successors) {
+        if (labels.has(target) && pageOf(pc) !== pageOf(target)) dispatchCases.add(target);
+    }
+}
 const pages = new Map();
 const linearHelpers = new Set([
     'SnowControlRead', 'SnowControlWrite', 'SnowDisplacedAddress', 'SnowEaAddress',
@@ -87,6 +117,7 @@ let residentBlocks = 0;
 let residentLoops = 0;
 let ramLoops = 0;
 let linearBlocks = 0;
+let constantRamSites = 0;
 let deferredCcrBlocks = 0;
 let elidedCcrUpdates = 0;
 let deferredCcrLoops = 0;
@@ -97,21 +128,27 @@ function optimizeCcr(span) {
     // These unconditional arithmetic emitters fully replace NZUE, don't read
     // those bits, and can only fault on the common SR mode check. The caller
     // guards that mode before the span and retains the ordinary entry.
-    const overwrites = span.map(({ body }) =>
-        body.includes('/* snow-ccr-linear */') && body.includes(modeCheck) &&
+    const effects = span.map(({ decoded }) => ccrEffects(decoded));
+    const overwrites = span.map(({ body }, index) =>
+        effects[index]?.mayReplaceNzue && body.includes(modeCheck) &&
         (body.match(nzue)?.length === 1) &&
         /^    state->sr = newsr_\w+(?: \| \w+)?;$/m.test(body) &&
         !/\bSnow\w+\(|\breturn\b|\bgoto\b/.test(body.replace(modeCheck, '')));
     let removed = 0;
-    const bodies = span.map(({ body }, i) => {
-        if (overwrites[i] && overwrites[i + 1]) {
+    let overwritten = false;
+    const bodies = [...span].reverse().map(({ body }, i) => {
+        const index = span.length - i - 1;
+        const eliminate = overwritten && overwrites[index];
+        overwritten = !!(overwrites[index] || (overwritten && effects[index]?.preservesNzue &&
+            !/\b(?:goto|return|Snow\w+\s*\()/.test(body)));
+        if (eliminate) {
             removed++;
-            return body.replace(nzue, '').replace(modeCheck, '');
+            return body.replace(nzue, '');
         }
         return body;
-    });
+    }).reverse();
     elidedCcrUpdates += removed;
-    return { bodies, needsModeGuard: removed > 0 };
+    return { bodies };
 }
 
 function emitBatch(span, bodies, restorePrefix, region, retryPrefix, ram) {
@@ -157,19 +194,24 @@ function addBlockPaths(entries, isHot) {
         if (span.length >= 2) {
             const length = span.length;
             // A preceding unclassified instruction could change the mode bits.
-            const pure = span.every(({ body }) => body.includes('/* snow-ccr-linear */') &&
-                !/\bSnow\w+\(|\breturn\b|\bgoto\b/.test(body.replace(modeCheck, '')));
             const original = span.map(entry => entry.body);
             const resident = isHot && hotEnough(span[0].pc, 0.000006) ? lowerRegion(span, original) : undefined;
             const defer = resident && original.filter(body => body.includes('snow-nzue-result')).length >= 2 &&
                 original.every(keepsDeferredNzue);
-            const { bodies, needsModeGuard } = defer ? { bodies: original.map(deferNzue) } :
-                pure ? optimizeCcr(span) : { bodies: original };
+            const { bodies } = defer ? { bodies: original.map(deferNzue) } : optimizeCcr(span);
             const region = bodies === original ? resident : resident && lowerRegion(span, bodies);
             const linear = linearRegion(region);
             if (linear) {
                 ++linearBlocks;
                 region.emitPreflight = linear.preflight;
+            }
+            if (region) {
+                const constantRam = planConstantRam(span, region.instructions);
+                if (constantRam.count) {
+                    constantRamSites += constantRam.count;
+                    const fallback = region.emitPreflight;
+                    region.emitPreflight = (op, bail) => constantRam.preflight(op, bail, fallback);
+                }
             }
             const commit = (defer ? publishNzue(region) : '') + (region?.commit ?? '');
             if (region) residentBlocks++;
@@ -177,8 +219,7 @@ function addBlockPaths(entries, isHot) {
             const code = emitBatch(span, bodies,
                 index => `${commit}state->instructions_left += ${length - index - 1}u; `,
                 region, index => `${commit}state->instructions_left += ${length - index}u; `);
-            const mode = (needsModeGuard ? ' && !(state->sr & 0x126000u)' : '') +
-                (linear ? ' && ' + linear.guard : '');
+            const mode = linear ? ' && ' + linear.guard : '';
             const first = span[0].entry;
             first.code = first.code.replace(/^(pc\d+: \{\n)/, '$1' +
                 `    if (state->instructions_left >= ${length}u${mode}) {\n` +
@@ -202,7 +243,7 @@ function addBlockPaths(entries, isHot) {
             continue;
         }
         if (span.length === (isHot ? 12 : 8) || (span.length && (span.at(-1).next !== pc || (isHot && leaders.has(pc))))) flush();
-        span.push({ entry, pc, body: m[1], next: Number(m[2]) });
+        span.push({ entry, pc, decoded: instructions.get(pc), body: m[1], next: Number(m[2]) });
     }
     flush();
 }
@@ -241,11 +282,11 @@ function collectLoopPaths(entries) {
             while (pc < end.entry.pc && span.length < 20 && linear.has(pc)) {
                 const op = linear.get(pc);
                 if (op.next <= pc) break;
-                span.push({ pc, ...op });
+                span.push({ pc, decoded: instructions.get(pc), ...op });
                 pc = op.next;
             }
             if (pc !== end.entry.pc) continue;
-            span.push({ pc, ...end });
+            span.push({ pc, decoded: instructions.get(pc), ...end });
             paths.push({ first, last: end.last, span });
         }
     }
@@ -325,17 +366,19 @@ for (const [i, m] of blocks.entries()) {
             (_, check, address, ext) => check + ' { SnowTrainFetch(state, ' + address + 'u, ' +
                 (ext === 'UINT32_MAX' ? 1 : 2) + 'u); snow_new_fetch = 1; return SNOW_AOT_CODE_CHANGED; }');
         code = code.replaceAll('    state->instructions_left--;', `    state->instructions_left--;\n    ++snow_hits[${pc}u];`);
-        const variantEdges = instruction && new Set([instruction, ...(instruction.patches ?? [])].flatMap(v => v.successors));
-        if (variantEdges?.size > 1 && !['return', 'rti', 'indirect', 'indirect-conditional'].includes(instruction.operation)) {
-            const ids = new Map();
-            code = code.replace(/goto pc(\d+);/g, (jump, dest) => {
-                if (!ids.has(dest)) {
-                    ids.set(dest, edgeSites.length);
-                    edgeSites.push([pc, Number(dest)]);
-                }
-                return `do { ++snow_edge_hits[${ids.get(dest)}u]; ${jump} } while (0);`;
-            });
-        }
+        const ids = new Map();
+        const countEdge = dest => {
+            if (!ids.has(dest)) {
+                ids.set(dest, edgeSites.length);
+                edgeSites.push([pc, Number(dest)]);
+            }
+            return `++snow_edge_hits[${ids.get(dest)}u];`;
+        };
+        code = code.replace(/(    if \(!state->instructions_left\) goto suspend;\n    )?goto pc(\d+);/g,
+            (_, repSuspend, dest) => repSuspend ? `    ${countEdge(dest)}\n${repSuspend}goto pc${dest};` :
+                `do { ${countEdge(dest)} goto pc${dest}; } while (0);`);
+        code = code.replaceAll('goto dispatch;', `SnowTrainTransfer(${pc}u, state->pc, 0u); goto dispatch;`)
+            .replace(/(    state->event_next_pc = (irqpc_\w+);\n)/g, `$1    SnowTrainTransfer(${pc}u, $2, 2u);\n`);
     }
     // Keep the known successors in the C graph. A scheduled event may run
     // nested ISRs, so select the branch using the restored PC, never the
@@ -351,6 +394,7 @@ for (const [i, m] of blocks.entries()) {
                     `    if (!state->refill) return ${event};\n` +
                     `    int rc = state->refill(state, ${event});\n` +
                     '    if (rc != SNOW_REFILLED) return rc;\n' +
+                    (track ? `    SnowTrainTransfer(${pc}u, state->pc, 1u);\n` : '') +
                     (targetLine ? `    if (state->pc == ${target}u) ${jump(target)}\n` : '') +
                     '    ' + jump(next);
             });
@@ -358,27 +402,39 @@ for (const [i, m] of blocks.entries()) {
     code = code.replace(/goto pc(\d+);/g, (edge, dest) => {
         if (!labels.has(Number(dest))) throw Error('Missing PC ' + dest);
         const target = pageOf(dest);
-        if ((dest >>> shift) === (pc >>> shift)) return edge;
+        if ((dest >>> shift) === (pc >>> shift)) {
+            if (target === page) return edge;
+            dispatchCases?.add(Number(dest));
+            if (hotOwners.has(page)) {
+                tailTargets.add(target);
+                return `do { state->pc = ${dest}u; __attribute__((musttail)) return snow_page_${target}(state, 0u); } while (0);`;
+            }
+            return `do { state->pc = ${dest}u; return SNOW_CONTINUE_DIRECT; } while (0);`;
+        }
         if (target === page) {
             // Preserve the former page boundary's budget and host handoff.
             return `do { state->pc = ${dest}u; if (!state->instructions_left) return SNOW_AOT_BUDGET; if (__builtin_expect(state->host_exit_pending && !state->irq_depth, 0)) return SNOW_HOST_YIELD; ${edge} } while (0);`;
         }
-        if (useBlocks && !localState && hotPageSet.has(page)) {
+        if (useRegions) dispatchCases?.add(Number(dest));
+        if (useBlocks && !localState && hotOwners.has(page)) {
             tailTargets.add(target);
             return `do { state->pc = ${dest}u; if (!state->instructions_left) return SNOW_AOT_BUDGET; ` +
-                `__attribute__((musttail)) return snow_page_${target}(state); } while (0);`;
+                `__attribute__((musttail)) return snow_page_${target}(state${useRegions ? ', 1u' : ''}); } while (0);`;
         }
         return 'do { state->pc = ' + dest + 'u; return state->instructions_left ? SNOW_CONTINUE : SNOW_AOT_BUDGET; } while (0);';
     }).replaceAll('goto dispatch;', () => {
-        const local = layout.groups.get(page).map(p => '(state->pc >> ' + shift + ') == ' + p + 'u').join(' || ');
+        const local = ((useRegions ? localSlots.get(page) : layout.groups.get(page)) ?? [])
+            .map(p => '(state->pc >> ' + shift + ') == ' + p + 'u').join(' || ');
         const targets = layout.targets.get(pc);
         let fast = '';
         if (targets) {
             direct.set(pc, targets);
-            fast = 'if (__builtin_expect(state->host_exit_pending && !state->irq_depth, 0)) return SNOW_HOST_YIELD; ' +
-                targets.map(t => 'if (state->pc == ' + t + 'u) goto pc' + t + '; ').join('');
+            fast = targets.map(t => `if (state->pc == ${t}u) { ` +
+                'if (__builtin_expect(state->host_exit_pending && !state->irq_depth, 0)) return SNOW_HOST_YIELD; ' +
+                `goto pc${t}; } `).join('');
         }
-        return 'do { ' + fast + 'if (' + local + ') goto dispatch; return SNOW_CONTINUE; } while (0);';
+        return 'do { ' + fast + `/* dispatch-from ${pc} */ ` +
+            (local ? 'if (' + local + ') goto dispatch; ' : '') + 'return SNOW_CONTINUE; } while (0);';
     });
     pages.get(page).push({ pc, code, rawCode });
 }
@@ -496,7 +552,7 @@ static inline __attribute__((always_inline)) int SnowTryRepMemoryEa(
 const inline = aliases + runtime.replace(helpers, 'static inline __attribute__((always_inline)) $&') +
     (useBlocks ? widthHelpers : '') + '\n';
 const units = Array.from({ length: Number(count) }, () => common + inline + blocked);
-const tailDeclarations = [...tailTargets].map(page => `int snow_page_${page}(SnowAotState *state);\n`).join('');
+const tailDeclarations = [...tailTargets].map(page => `int snow_page_${page}(${functionParams});\n`).join('');
 const hotUnits = new Map(physicalHot.map(page => [page, common + tailDeclarations + inline + blocked +
     (useBlocks ? linearMemory + loopCcr + regionHelpers + graphHelpers + graphRamHelpers + nativeValueHelpers : '')]));
 let dispatch = common + (useBlocks ? '' : source.slice(guard, fnStart).replace(/^static /, ''));
@@ -508,7 +564,10 @@ if (track) {
             `const uint32_t snow_${kind}_pcs[][2] = {${sites}};\nconst uint32_t snow_${kind}_count = ${records.length}u;\n`;
     }
 }
-let table = 'static int (*const pages[])(SnowAotState *) = {\n';
+let table = `static int (*const pages[])(${functionParams}) = {\n`;
+const functionIndex = new Map([...pages.keys()].map((page, index) => [page, index + 1]));
+const unitWeights = units.map(() => 0);
+let deferredCheckpoints = 0;
 for (const [page, entries] of pages) {
     let graphCode = '';
     let graphSelector = '';
@@ -520,18 +579,27 @@ for (const [page, entries] of pages) {
             span.every(({ body }) => !body.replace(/\/\*[^]*?\*\//g, '').trim())), isHot);
         if (isHot && !localState) {
             const entryMap = new Map(entries.map(entry => [entry.pc, entry]));
-            for (const graph of planGraphs(entries, instructions, predecessors, returnPcs, page, profile, hotEnough)) {
-                const { code, enter, budgets, ramSlots, fixedMode, opcodes, nativeValues } = emitGraph(graph, exactEntries, profile);
-                for (const pc of graph.entrances) {
-                    const entry = entryMap.get(pc);
-                    entry.code = entry.code.replace(/^(pc\d+: \{\n)/, '$1' + enter(pc));
+            const bySlot = new Map();
+            for (const entry of entries) {
+                const slot = entry.pc >>> shift;
+                if (!bySlot.has(slot)) bySlot.set(slot, []);
+                bySlot.get(slot).push(entry);
+            }
+            for (const graphEntries of useRegions ? bySlot.values() : [entries]) {
+                for (const graph of planGraphs(graphEntries, instructions, predecessors, returnPcs, profile, hotEnough)) {
+                    const directExit = (from, to) => useRegions && labels.has(to) && (from >>> shift) === (to >>> shift);
+                    const { code, enter, budgets, ramSlots, fixedMode, opcodes, nativeValues } = emitGraph(graph, exactEntries, profile, directExit);
+                    for (const pc of graph.entrances) {
+                        const entry = entryMap.get(pc);
+                        entry.code = entry.code.replace(/^(pc\d+: \{\n)/, '$1' + enter(pc));
+                    }
+                    if (graph.entrances.length > 1) graphSelector = '    uint32_t snow_graph_entry;\n';
+                    graphCode += code;
+                    graphLayouts.push({ entry: graph.first, loopEnd: graph.loop?.last,
+                        instructions: graph.nodes.size, blocks: graph.groups.length, entries: graph.entrances,
+                        entryBudget: budgets?.get(graph.first), ramSlots, ...(fixedMode ? { fixedMode } : {}),
+                        ...(opcodes.size ? { opcodes: Object.fromEntries(opcodes) } : {}), ...(nativeValues ? { nativeValues } : {}) });
                 }
-                if (graph.entrances.length > 1) graphSelector = '    uint32_t snow_graph_entry;\n';
-                graphCode += code;
-                graphLayouts.push({ entry: graph.first, loopEnd: graph.loop?.last,
-                    instructions: graph.nodes.size, blocks: graph.groups.length, entries: graph.entrances,
-                    entryBudget: budgets?.get(graph.first), ramSlots, ...(fixedMode ? { fixedMode } : {}),
-                    ...(opcodes.size ? { opcodes: Object.fromEntries(opcodes) } : {}), ...(nativeValues ? { nativeValues } : {}) });
             }
         }
         for (const entry of entries) {
@@ -543,9 +611,11 @@ for (const [page, entries] of pages) {
         }
     }
     const fn = 'snow_page_' + page;
-    dispatch += 'int ' + fn + '(SnowAotState *);\n';
-    for (const slot of layout.groups.get(page)) table += '    [' + slot + '] = ' + fn + ',\n';
-    const index = page % units.length;
+    dispatch += `int ${fn}(${functionParams});\n`;
+    if (useRegions) table += `    [${functionIndex.get(page)}] = ${fn},\n`;
+    else for (const slot of layout.groups.get(page)) table += '    [' + slot + '] = ' + fn + ',\n';
+    const index = useRegions ? unitWeights.indexOf(Math.min(...unitWeights)) : page % units.length;
+    if (useRegions && !hotUnits.has(page)) unitWeights[index] += layout.regions.get(page).weight;
     // The ABI allocates the state and each backing memory separately.
     // The external P/X/Y aliases remain aliases of one another.
     const stateParam = useBlocks ? 'SnowAotState *restrict state' : 'SnowAotState *state';
@@ -563,10 +633,12 @@ for (const [page, entries] of pages) {
             (e.rawCode.match(/\bgoto pc/g) ?? []).length !== 1 ||
             !e.rawCode.trimEnd().endsWith('    goto pc' + i.successors[0] + ';\n}')) continue;
         e.code = e.code.replace('    if (state->instructions_left == 0) goto suspend;\n', '');
+        ++deferredCheckpoints;
     }
-    const paths = pagePaths(entries, graphCode, dispatchHits, pruned);
-    let body = graphSelector + 'dispatch:\n'
+    const paths = pagePaths(entries, graphCode, dispatchCases, pruned);
+    let body = graphSelector + (useRegions ? '    if (!handoff) goto entry;\n' : '') + 'dispatch:\n'
         + '    if (__builtin_expect(state->host_exit_pending && !state->irq_depth, 0)) return SNOW_HOST_YIELD;\n'
+        + (useRegions ? 'entry:\n' : '')
         + '    switch (state->pc) {\n'
         + paths.cases
         + '    default: return SNOW_AOT_UNMAPPED;\n    }\n'
@@ -597,7 +669,7 @@ for (const [page, entries] of pages) {
         body = foldFlags(body);
         body = lowerMacWidths(body, () => ++alignedMacs);
     }
-    const code = 'int ' + fn + '(' + stateParam + ') {\n' + body;
+    const code = 'int ' + fn + '(' + stateParam + (useRegions ? ', unsigned handoff' : '') + ') {\n' + body;
     if (hotUnits.has(page)) hotUnits.set(page, hotUnits.get(page) + code);
     else units[index] += code;
 }
@@ -607,17 +679,42 @@ dispatch += 'int SnowRefillCpu(SnowAotState *state) {\n' +
     '    state->rep_cycles_left += 0u - state->instructions_left;\n' +
     '    state->instructions_left = 0;\n' +
     '    return state->refill ? state->refill(state, 0) : SNOW_AOT_BUDGET;\n}\n';
+let routing = '';
+if (useRegions) {
+    const mixed = [], slotTable = [];
+    for (const [slot, pcs] of slots) {
+        const page = pageOf(pcs[0]);
+        if (localSlots.get(page)?.includes(slot)) slotTable.push(`    [${slot}] = ${functionIndex.get(page)},`);
+        else {
+            slotTable.push(`    [${slot}] = -${mixed.length + 1},`);
+            const minor = new Map(pcs.map(pc => [pc & ((1 << shift) - 1), functionIndex.get(pageOf(pc))]));
+            mixed.push(`    {${Array.from({ length: 1 << shift }, (_, offset) => minor.get(offset) ?? functionIndex.get(page)).join(', ')}},`);
+        }
+    }
+    const slotType = Math.max(mixed.length, pages.size) <= 32767 ? 'int16_t' : 'int32_t';
+    const mixedType = pages.size <= 65535 ? 'uint16_t' : 'uint32_t';
+    dispatch += `static const ${slotType} slot_owner[] = {\n${slotTable.join('\n')}\n};\n`;
+    if (mixed.length) dispatch += `static const ${mixedType} mixed_owner[][${1 << shift}] = {\n${mixed.join('\n')}\n};\n`;
+    routing = '        if (page >= sizeof(slot_owner)/sizeof(slot_owner[0])) return SNOW_AOT_UNMAPPED;\n' +
+        '        int32_t region = slot_owner[page];\n' +
+        (mixed.length ? `        if (region < 0) region = mixed_owner[-region - 1][state->pc & ${(1 << shift) - 1}u];\n` : '') +
+        '        if (!region) return SNOW_AOT_UNMAPPED;\n        page = region;\n';
+}
 dispatch += table + '};\nint SnowAotRun(SnowAotState *state, uint32_t budget) {\n'
     + '    if (!SnowBeginRun(state, budget)) return SNOW_AOT_BUDGET;\n'
+    + (track ? '    SnowTrainTransfer(UINT32_MAX, state->pc, state->irq_depth ? 3u : 4u);\n' : '')
+    + (useRegions ? '    unsigned handoff = 1;\n' : '')
     + '    for (;;) {\n        uint32_t page = state->pc >> ' + shift + ';\n'
-    + '        if (page >= sizeof(pages)/sizeof(pages[0]) || !pages[page]) return SNOW_AOT_UNMAPPED;\n'
-    + '        int status = pages[page](state);\n        if (status != SNOW_CONTINUE) return status;\n    }\n}\n'
+    + (useRegions ? routing : '        if (page >= sizeof(pages)/sizeof(pages[0]) || !pages[page]) return SNOW_AOT_UNMAPPED;\n')
+    + `        int status = pages[page](state${handoffArg});\n`
+    + (useRegions ? '        handoff = status != SNOW_CONTINUE_DIRECT;\n        if (handoff && status != SNOW_CONTINUE) return status;\n' :
+        '        if (status != SNOW_CONTINUE) return status;\n') + '    }\n}\n'
     + source.slice(tail);
 mkdirSync(output, {recursive:true});
 for (const [page, code] of hotUnits) writeFileSync(join(output, 'hot_' + page + '.c'), code);
 for (const [i, code] of units.entries()) writeFileSync(join(output, 'part_' + i + '.c'), code);
 writeFileSync(join(output, 'dispatch.c'), dispatch);
-console.log(blocks.length, 'instructions,', pages.size, 'pages,', units.length + hotUnits.size, 'units');
+console.log(blocks.length, 'instructions,', pages.size, useRegions ? 'regions,' : 'pages,', units.length + hotUnits.size, 'units');
 
 const files = ['dispatch.c', 'snow_firmware.c', ...[...hotUnits.keys()].map(page => 'hot_' + page + '.c'),
     ...units.map((_, index) => 'part_' + index + '.c')];
@@ -626,5 +723,7 @@ writeFileSync(join(output, 'sources.cmake'), 'set(snow_sources\n    ' + files.jo
     (dispatchHits ? 'set(SNOW_HAS_DISPATCH_PROFILE ON)\n' : ''));
 writeFileSync(join(output, 'layout.json'),
     JSON.stringify({ hotPages, ...(dispatchHits ? { pruned } : {}), blockLengths, localState, loopLengths, elidedCcrUpdates, deferredCcrLoops,
-        residentBlocks, residentLoops, ramLoops, linearBlocks, deferredCcrBlocks, foldedFlags, alignedMacs,
-        jumpLayout: {...layout.stats, direct: Object.fromEntries(direct)}, graphs: graphLayouts }, null, 2) + '\n');
+        residentBlocks, residentLoops, ramLoops, linearBlocks, constantRamSites, deferredCcrBlocks, foldedFlags, alignedMacs,
+        deferredCheckpoints, ...(useRegions ? { controlLayout: {...layout.stats, unitWeights, mixedSlots: [...slots.keys()].length -
+            [...localSlots.values()].reduce((sum, list) => sum + list.length, 0), direct: Object.fromEntries(direct)} } :
+            { jumpLayout: {...layout.stats, direct: Object.fromEntries(direct)} }), graphs: graphLayouts }, null, 2) + '\n');

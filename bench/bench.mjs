@@ -2,30 +2,35 @@ import { spawn } from 'node:child_process';
 import { createInterface } from 'node:readline';
 import { fileURLToPath } from 'node:url';
 import { readFileSync, statSync } from 'node:fs';
+import { join } from 'node:path';
 
 const rate = 44100, seed = 0x71af2305, cycleSeconds = 20;
+const file = path => new URL(path, import.meta.url);
+const nativePackage = process.env.SNOW_BENCH_NATIVE_PACKAGE ?? fileURLToPath(file('../engine/'));
+const nativeRunner = process.env.SNOW_BENCH_NATIVE_RUNNER ?? fileURLToPath(file('build/bench_native.exe'));
+const asmjitRunner = fileURLToPath(file('build/bench_asmjit.exe'));
 const args = process.argv.slice(2);
-const named = args[0] === '--seconds';
+const fixedAudio = args[0] === '--audio-seconds';
+const named = args[0] === '--seconds' || fixedAudio;
 if (named) args.shift();
 const seconds = Number(args[0] ?? 10);
 if (args.length > 1 || !Number.isSafeInteger(seconds) || seconds < 1 || seconds > 2147483647 ||
     (named && !args.length)) {
-    console.error('Usage: node bench/bench.mjs [N | --seconds N]  (default 10 seconds)');
+    console.error('Usage: node bench/bench.mjs [N | --seconds N | --audio-seconds N]  (default 10 wall seconds)');
     process.exit(2);
 }
 
 function checkInputs() {
-    const file = path => new URL(path, import.meta.url);
     const firmware = readFileSync(file('../firmware/snow_command_stream_be.bin'));
-    for (const [source, binary, library] of [
-        ['../engine/snow_firmware.c', 'native', '../engine/native/lib/virus_abi.lib'],
-        ['../sd88me_route/build/generated/firmware.inl', 'asmjit', 'build/route/virus_sd88me.lib']
+    for (const [source, runner, library] of [
+        [join(nativePackage, 'snow_firmware.c'), nativeRunner, join(nativePackage, 'native/lib/virus_abi.lib')],
+        [file('../sd88me_route/build/generated/firmware.inl'), asmjitRunner, file('build/route/virus_sd88me.lib')]
     ]) {
-        const exe = statSync(file('build/bench_' + binary + '.exe'));
-        if ([library, source, 'runner.cpp', '../mintest/virus_presets.h'].some(path => statSync(file(path)).mtimeMs > exe.mtimeMs))
-            throw Error('Stale ' + binary + ' runner. Rebuild with bench/run.ps1.');
+        const exe = statSync(runner);
+        if ([library, source, file('runner.cpp'), file('../mintest/virus_presets.h')].some(path => statSync(path).mtimeMs > exe.mtimeMs))
+            throw Error('Stale runner at ' + runner);
         let offset = 0;
-        for (const [word] of readFileSync(file(source), 'utf8').matchAll(/0x[0-9a-f]{6}/gi)) {
+        for (const [word] of readFileSync(source, 'utf8').matchAll(/0x[0-9a-f]{6}/gi)) {
             if (offset + 3 > firmware.length || Number(word) !== firmware.readUIntBE(offset, 3))
                 throw Error('Firmware mismatch in ' + source + ' at byte ' + offset);
             offset += 3;
@@ -114,8 +119,7 @@ function score(count) {
 }
 
 const workers = [];
-function launch(name) {
-    const path = fileURLToPath(new URL('./build/bench_' + name + '.exe', import.meta.url));
+function launch(name, path) {
     const child = spawn(path, [], { stdio: ['pipe', 'pipe', 'inherit'], windowsHide: true });
     workers.push(child);
     const lines = createInterface({ input: child.stdout })[Symbol.asyncIterator]();
@@ -131,8 +135,10 @@ function launch(name) {
 }
 
 async function run() {
+    if (!!process.env.SNOW_BENCH_NATIVE_PACKAGE !== !!process.env.SNOW_BENCH_NATIVE_RUNNER)
+        throw Error('Set both SNOW_BENCH_NATIVE_PACKAGE and SNOW_BENCH_NATIVE_RUNNER to select an archived baseline.');
     checkInputs();
-    const engines = [launch('native'), launch('asmjit')];
+    const engines = [launch('native', nativeRunner), launch('asmjit', asmjitRunner)];
     const counts = await Promise.all(engines.map(async e => Number(await e())));
     if (counts[0] !== counts[1] || !(counts[0] > 1)) throw Error('Preset table mismatch');
     const { chunks, release, releaseCount } = score(counts[0]);
@@ -143,7 +149,7 @@ async function run() {
     }
     for (const engine of engines)
         if (await engine('start') !== 'ready') throw Error('Warmup failed');
-    console.log('seed=0x' + seed.toString(16) + ' budget=' + seconds + 's, alternating Native / AsmJit');
+    console.log(`seed=0x${seed.toString(16)} ${fixedAudio ? 'audio' : 'wall'}=${seconds}s, alternating Native / AsmJit`);
     const begin = performance.now();
     let rounds = 0, elapsed = 0, messages = 0, peak = 0;
     const data = [];
@@ -164,7 +170,7 @@ async function run() {
         elapsed = (performance.now() - begin) / 1000;
         if (process.stdout.isTTY)
             process.stdout.write('\r' + elapsed.toFixed(1) + 's   presets=' + Math.ceil(rounds / 20) + '   MIDI=' + messages);
-    } while (elapsed < seconds);
+    } while (fixedAudio ? rounds < seconds * 10 : elapsed < seconds);
     if (process.stdout.isTTY) console.log();
     const audio = data[0][0] / rate;
     console.log(`elapsed=${elapsed.toFixed(3)}s audio_each=${audio.toFixed(1)}s preset_changes=${Math.ceil(rounds / 20) - 1} MIDI=${messages} peak_keys=${peak}`);

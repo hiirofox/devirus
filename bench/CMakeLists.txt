@@ -4,8 +4,9 @@ set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
 get_filename_component(root "${CMAKE_CURRENT_SOURCE_DIR}/.." ABSOLUTE)
 
-# Only use the published package, even when another build is in the CMake registry.
-set(devirus_DIR "${root}/engine/native/lib/cmake/devirus")
+# Resolve exactly the requested package, including archived baseline builds.
+set(SNOW_NATIVE_PACKAGE "${root}/engine" CACHE PATH "Published Native engine package")
+set(devirus_DIR "${SNOW_NATIVE_PACKAGE}/native/lib/cmake/devirus")
 find_package(devirus CONFIG REQUIRED NO_DEFAULT_PATH PATHS "${devirus_DIR}")
 set(ROUTE_MODE jit CACHE STRING "" FORCE)
 add_subdirectory("${root}/sd88me_route" route EXCLUDE_FROM_ALL)

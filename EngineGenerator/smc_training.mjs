@@ -5,13 +5,21 @@ import { semantic } from './smc.mjs';
 
 // Re-run the deterministic workload after discovering a previously static
 // fetch or new OPC. Never merge counts from partial runs into the final pass.
-export function collectSmc(work, executable, hits, timeout, build) {
+export function collectSmc(work, executable, hits, timeout, build, seed) {
     const raw = join(work, 'smc-fetches.txt');
     const candidate = join(work, 'smc-candidate.json');
     const output = join(work, 'smc-profile.json');
     const examples = new Map();
+    function observe(pc, word, extension, opc) {
+        const branch = semantic(word).field === 4095 || word === 0xaf080 || word === 0xbf080;
+        const key = `${pc}:${opc}` + (branch ? `:${word}:${extension}` : '');
+        if (!examples.has(key)) examples.set(key, {pc, word, extension, opc});
+    }
+    if (seed) for (const { pc, word, extension, opc } of JSON.parse(readFileSync(seed, 'utf8')).observations) {
+        observe(pc, word, extension, opc);
+    }
     for (let pass = 0; pass < 32; ++pass) {
-        build(pass ? candidate : undefined);
+        build(pass ? candidate : seed);
         rmSync(raw, {force:true});
         const r = spawnSync(executable, [], {stdio:'inherit', timeout,
             env:{...process.env, SNOW_HITS:hits, SNOW_SMC_OUT:raw}});
@@ -24,9 +32,7 @@ export function collectSmc(work, executable, hits, timeout, build) {
                 throw Error('Bad SMC observation: ' + line);
             const k = pc + ':' + opc;
             counts.set(k, (counts.get(k) ?? 0) + count);
-            const branch = semantic(word).field === 4095 || word === 0xaf080 || word === 0xbf080;
-            const key = branch ? k + ':' + word + ':' + extension : k;
-            if (!examples.has(key)) examples.set(key, {pc, word, extension, opc});
+            observe(pc, word, extension, opc);
         }
         const sites = {};
         for (const [key, count] of counts) {

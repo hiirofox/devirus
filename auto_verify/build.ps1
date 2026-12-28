@@ -58,9 +58,12 @@ try {
     if (!(Test-Path -LiteralPath (Join-Path $build 'build.ninja')) -or
         $settings -notcontains "SNOW_ENGINE:PATH=$($engine.Replace('\','/'))" -or
         $settings -notcontains 'CMAKE_BUILD_TYPE:STRING=Release' -or
-        $settings -notcontains 'BUILD_TESTING:BOOL=ON') {
+        $settings -notcontains 'BUILD_TESTING:BOOL=ON' -or
+        ($Published -and $settings -notcontains 'SNOW_PC_HIT_TEST:BOOL=OFF')) {
+        $profileOptions = @()
+        if ($Published) { $profileOptions += '-DSNOW_PC_HIT_TEST:BOOL=OFF' }
         cmake -S $PSScriptRoot -B $build -G Ninja -DCMAKE_BUILD_TYPE=Release -DBUILD_TESTING:BOOL=ON `
-            "-DSNOW_ENGINE:PATH=$engine" "-DCMAKE_C_COMPILER=$clang" "-DCMAKE_CXX_COMPILER=$clang"
+            "-DSNOW_ENGINE:PATH=$engine" "-DCMAKE_C_COMPILER=$clang" "-DCMAKE_CXX_COMPILER=$clang" @profileOptions
         if ($LASTEXITCODE) { throw 'auto_verify configure failed' }
     }
     $targets = @('auto_verify')

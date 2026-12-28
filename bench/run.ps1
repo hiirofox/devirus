@@ -31,7 +31,8 @@ try {
         & $python -c "import sys; sys.path.insert(0, 'sd88me_route'); import generate; generate.prepare(); generate.embed(generate.DEFAULT_FIRMWARE)"
         if ($LASTEXITCODE) { throw 'Cannot prepare DSP56300 sources or firmware' }
     }
-    cmake -S bench -B bench/build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_C_COMPILER=$clang" "-DCMAKE_CXX_COMPILER=$clang"
+    cmake -S bench -B bench/build -G Ninja -DCMAKE_BUILD_TYPE=Release "-DCMAKE_C_COMPILER=$clang" "-DCMAKE_CXX_COMPILER=$clang" `
+        "-DSNOW_NATIVE_PACKAGE=$((Resolve-Path engine).ProviderPath)"
     if ($LASTEXITCODE) { throw 'Configure failed' }
     cmake --build bench/build --parallel 16
     if ($LASTEXITCODE) { throw 'Build failed' }

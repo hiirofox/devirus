@@ -77,7 +77,7 @@ function profileLayout() {
         Number(timeout) * 1000, profile => {
             prepare('reference', 'tracked', [], undefined, profile);
             build('tracked', 'tracked', 'snow_train', ['-DSNOW_TRACK=ON', '-DSNOW_OPT_LEVEL=1']);
-        });
+        }, process.env.SNOW_SMC_SEED);
     const pages = new Map();
     for (const [pc, count] of readGuestProfile(hits).hits) {
         const page = pc >>> 9;
@@ -146,7 +146,7 @@ function pgo() {
     if (toolchain.status !== 0) throw Error('Failed to identify the compiler');
     writeFileSync(join(work, 'pgo.json'), JSON.stringify({
         sourceSha256: before, profileSha256: sha256(readFileSync(profile)), compiler: toolchain.stdout.trim(),
-        flags: ['-O3', '-ffast-math', '-fprofile-use']
+        flags: ['-O3', '-ffast-math', '-march=native', '-fprofile-use'], pcHitOptim: prune
     }, null, 2) + '\n');
 }
 
@@ -163,6 +163,9 @@ function publish() {
     const src = join(work, 'release');
     const meta = verifiedPgo();
     const pcm = validate('pgo');
+    if (process.env.SNOW_PCM_BASELINE && sha256(readFileSync(process.env.SNOW_PCM_BASELINE)) !== pcm.sha256) {
+        throw Error('Candidate PCM differs from SNOW_PCM_BASELINE');
+    }
     const dst = join(work, 'publish-' + Date.now());
     const engine = resolve(root, '../engine');
     mkdirSync(dst);

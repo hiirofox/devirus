@@ -16,13 +16,21 @@ Stages can be run independently in this order.
     prepare -> reference -> profile -> pgo -> publish
 
 prepare generates and splits the reference and untrained candidate. profile
-counts DSP instruction PCs in the headless reference and updates the candidate
-layout. pgo runs snow_train on the LLVM-instrumented candidate and then
+counts DSP instructions and transfers in the headless reference and partitions
+the candidate using those counters and the decoded CFG. pgo runs snow_train on
+the LLVM-instrumented candidate and then
 builds the optimized native archive. publish runs snow_verify on the reference
 and optimized candidate, compares float32 PCM, and moves the validated result
 to engine/. Both tools use the same fixed-seed workload: 25 seconds of
 captured audio after 0.8 seconds of discarded warmup.
 The previous engine is retained under EngineGenerator/work/.
+
+Set SNOW_PCM_BASELINE to a saved float32 PCM file to require an additional
+comparison before publishing. For an unchanged firmware and configuration,
+SNOW_SMC_SEED can point to a saved smc-profile.json to start discovery with
+known observations. The offline replay still runs and can discover new forms.
+SNOW_PC_HIT_OPTIM controls the separate experimental dispatch pruning and is
+off by default.
 
 The release stage can build the uninstrumented profile-free candidate.
 The validate stage runs the reference/candidate PCM comparison without publishing.

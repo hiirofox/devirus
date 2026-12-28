@@ -1,6 +1,15 @@
 #include "snow_boot.h"
 int jit_step(SnowAotState *, uint32_t);
-#define SnowAotRun jit_step
+
+static int ref_run_slice(SnowAotState *state, uint32_t budget) {
+    // jit_step owns the whole slice and reports its remaining cycles on exit.
+    // A native MMIO callback can otherwise zero cpu_slice while jit_step still
+    // uses the original budget, making settle_cpu subtract across the wrap.
+    state->refill = 0;
+    return jit_step(state, budget);
+}
+
+#define SnowAotRun ref_run_slice
 #define SnowHostSubmit RefHostSubmit
 #define SnowHostRead RefHostRead
 #define SnowBootRun RefBootRun

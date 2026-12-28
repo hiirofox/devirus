@@ -219,7 +219,7 @@ function preservesMode({ body }) {
     return true;
 }
 
-export function planGraphs(entries, instructions, predecessors, returnPcs, page, profile, hotEnough) {
+export function planGraphs(entries, instructions, predecessors, returnPcs, profile, hotEnough) {
     const candidates = new Map();
     const allEntries = new Set(entries.map(({ pc }) => pc));
     for (const entry of entries) {
@@ -328,7 +328,7 @@ function pendingAt({ entrances, loop }, nodes) {
     return incoming;
 }
 
-export function emitGraph(graph, exactEntries, profile) {
+export function emitGraph(graph, exactEntries, profile, directExit) {
     const { first, loop, groups, entrances, nodes, allEntries } = graph;
     const label = (pc, banked) => `snow_graph_${first}_${pc}${banked ? '_ram' : ''}`;
     const sideExit = `snow_graph_${first}_exit`;
@@ -372,7 +372,8 @@ export function emitGraph(graph, exactEntries, profile) {
         return `snow_exit_pc = ${pc}u; ${charge(cost)}snow_status = -1; goto ${fromNative ? nativeExit : sideExit};`;
     };
     const leave = (pc, from) => allEntries.has(pc) ? `goto pc${pc};` :
-        `/* dispatch-from ${from} */ state->pc = ${pc}u; return snow_left ? SNOW_CONTINUE : SNOW_AOT_BUDGET;`;
+        `/* dispatch-from ${from} */ state->pc = ${pc}u; return ${directExit(from, pc) ? 'SNOW_CONTINUE_DIRECT' :
+            'snow_left ? SNOW_CONTINUE : SNOW_AOT_BUDGET'};`;
     const edge = (pc, banked, finished, from) => nodes.has(pc) ?
         `${prefixes?.get(pc) === finished ? '' : charge(finished)}goto ${label(pc, banked)};` :
         `${charge(finished)}${publish(banked)}${leave(pc, from)}`;

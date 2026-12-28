@@ -12,7 +12,12 @@ powershell -ExecutionPolicy Bypass -File bench/run.ps1 60
 ```powershell
 node bench/bench.mjs
 node bench/bench.mjs --seconds 60
+node bench/bench.mjs --audio-seconds 40
 ```
+
+`--audio-seconds` 固定每路渲染帧数。跨版本比较时用同一参数重复运行，两路会经过相同的预设、MIDI 和分块序列。
+
+复测已归档的 Native 包时，用独立 CMake 构建目录和 `-DSNOW_NATIVE_PACKAGE=<包目录>` 构建 `bench_native`。在运行控制器前设置 `SNOW_BENCH_NATIVE_PACKAGE` 和 `SNOW_BENCH_NATIVE_RUNNER`，分别指向该包及新链接的运行器。AsmJit 继续使用 `bench/build` 中的原运行器。比较完成后清除两个环境变量。
 
 ## 构建依赖
 
@@ -42,7 +47,7 @@ py -3.12 -c "import sys; sys.path.insert(0, 'sd88me_route'); import generate; ge
 - 启动前核对固件命令流和构建产物时间。各自初始化并预热 0.5 秒音频，随后开始计时。编译、启动和预热均不占用指定预算。
 - 固定种子 `0x71af2305`，每 20 秒音频循环同一段演奏，包含 10 个预设，每 2 秒音频换一次。循环边界释放剩余按键。全程保持同一引擎实例。
 - 键号 24–108，最多同时按下 32 个不同键，计划按键时间 0.4–12 秒。包含随机力度、弯音、CC 和复音触后。换音色时先松键，再重发仍按住的音符。循环、切换和停止会截断部分音符，按键数与固件声部数可能不同。
-- 44.1 kHz 双声道，每块至多 441 帧，在事件边界分块。每轮向两路发送相同的 0.1 秒音频负载，顺序逐轮交替。两路完成后检查墙钟截止时间，允许超出最后一轮耗时。机器速度决定实际完成的轮数，两路在一次运行内的总帧数严格相同。
+- 44.1 kHz 双声道，每块至多 441 帧，在事件边界分块。每轮向两路发送相同的 0.1 秒音频负载，顺序逐轮交替。墙钟模式在两路完成后检查截止时间，固定音频模式在完成指定帧数后结束。
 - 该固定曲目用于可重复的应用性能测试。更广的随机覆盖、PCM 逐位对比和错误回放见 [auto_verify](auto_verify/README.md)。
 
 ## 读数

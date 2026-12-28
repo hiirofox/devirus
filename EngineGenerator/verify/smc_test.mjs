@@ -74,6 +74,11 @@ writeFileSync(join(cwd,'train.c'), `
 #include <inttypes.h>
 #include "smc.h"
 int snow_new_fetch;
+void SnowTrainTransfer(uint32_t from, uint32_t to, unsigned kind) {
+    (void)from;
+    (void)to;
+    (void)kind;
+}
 int main(void) {
     uint32_t p[2] = {0,0x0c0000};
     SnowAotState s = {0};
