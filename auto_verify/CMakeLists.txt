@@ -16,7 +16,7 @@ if(NOT SNOW_ENGINE)
     execute_process(COMMAND "${NODE}" "${generator}/generate.mjs" release "${SNOW_ENGINE}"
         WORKING_DIRECTORY "${ROOT}" COMMAND_ERROR_IS_FATAL ANY)
     execute_process(COMMAND "${NODE}" "${generator}/split/split.mjs" "${SNOW_ENGINE}/snow.c"
-        "${SNOW_ENGINE}" 16 2 640 11 12 637 5 8 641 645 646 9 648 6 1 --blocks
+        "${SNOW_ENGINE}" 20 2 640 11 12 637 5 8 641 645 646 9 648 6 1 --blocks
         WORKING_DIRECTORY "${ROOT}" COMMAND_ERROR_IS_FATAL ANY)
 endif()
 set(ROUTE "${ROOT}/sd88me_route")

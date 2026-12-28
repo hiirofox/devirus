@@ -15,7 +15,7 @@ function(snow_pc_hits target)
     set(pages)
     foreach(src IN LISTS inputs)
         get_filename_component(name "${src}" NAME)
-        if(name STREQUAL "dispatch.c" OR name MATCHES "^(hot_|part_).*[.]c$")
+        if(name STREQUAL "dispatch.c" OR name MATCHES "^(hot_|part_|region_).*[.]c$")
             get_filename_component(input "${src}" ABSOLUTE BASE_DIR "${base}")
             set(out "${CMAKE_CURRENT_BINARY_DIR}/pc_hit/${name}")
             add_custom_command(OUTPUT "${out}"

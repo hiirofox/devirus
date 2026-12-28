@@ -40,7 +40,7 @@ function run(command, args, env = process.env) {
 function prepare(mode, name = mode, pages = hotPages, pcProfile, smc) {
     const source = join(work, name);
     run(process.execPath, [join(root, 'generate.mjs'), mode, source], smc ? {...process.env, SNOW_SMC_PROFILE:smc} : process.env);
-    run(process.execPath, [join(root, 'split/split.mjs'), join(source, 'snow.c'), source, '16',
+    run(process.execPath, [join(root, 'split/split.mjs'), join(source, 'snow.c'), source, mode === 'release' ? '20' : '16',
         ...pages.map(String), ...(mode === 'release' ? ['--blocks'] : []),
         ...(pcProfile ? ['--pc-profile=' + pcProfile] : []),
         ...(name === 'tracked' ? ['--track'] : [])],
@@ -162,8 +162,11 @@ function verifiedPgo() {
 function publish() {
     const src = join(work, 'release');
     const meta = verifiedPgo();
-    const pcm = validate('pgo');
-    if (process.env.SNOW_PCM_BASELINE && sha256(readFileSync(process.env.SNOW_PCM_BASELINE)) !== pcm.sha256) {
+    const baseline = process.env.SNOW_PCM_BASELINE;
+    const skipPcm = process.env.SNOW_SKIP_PCM_VERIFY === '1';
+    if (skipPcm && baseline) throw Error('SNOW_SKIP_PCM_VERIFY cannot be combined with SNOW_PCM_BASELINE');
+    const pcm = skipPcm ? null : validate('pgo');
+    if (baseline && sha256(readFileSync(baseline)) !== pcm.sha256) {
         throw Error('Candidate PCM differs from SNOW_PCM_BASELINE');
     }
     const dst = join(work, 'publish-' + Date.now());

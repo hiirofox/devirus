@@ -11,7 +11,7 @@ set(SNOW_WATCH_PCS "471,472,48c,492,4a0,4a1,4cc,4d9,4e4,507" CACHE STRING "Comma
 set(sources)
 foreach(file IN LISTS snow_sources)
     set(input "${SNOW_ENGINE}/${file}")
-    if(file MATCHES "^(hot_|part_)")
+    if(file MATCHES "^(hot_|part_|region_)")
         set(output "${CMAKE_CURRENT_BINARY_DIR}/probed/${file}")
         add_custom_command(OUTPUT "${output}"
             COMMAND "${NODE_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/probe.mjs" "${input}" "${output}" "${SNOW_ENGINE}/cfg.json" "${SNOW_WATCH_PCS}"

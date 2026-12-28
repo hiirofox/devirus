@@ -17,7 +17,7 @@
 | 固件与入口 | [firmware.mjs](EngineGenerator/firmware.mjs)、[snow_profile.mjs](EngineGenerator/snow_profile.mjs) 处理固件镜像、Snow 描述符、覆盖区和入口提示。按故障 PC、preset 或异常数据硬编码语义会掩盖上游问题。 |
 | 指令与 CFG | [generate.mjs](EngineGenerator/generate.mjs) 串联生成。 [translator.mjs](EngineGenerator/translator.mjs) 中 analyze、formBlocks 处理指令、后继、入口和循环边界。生成目录的 cfg.json 可按十进制 pc 查指令、长度、flow、successors、patches 和 blocks。间接目标的已知集合有局限。 |
 | 基础 C | [c_backend.mjs](EngineGenerator/c_backend.mjs) 发射 snow.c。标号、分支、模式检查、状态字段、注释标记也被下游当成匹配接口。原始 snow.c 不是最终编译形态。 |
-| 切分与优化 | [control_layout.mjs](EngineGenerator/split/control_layout.mjs) 从 CFG 和 Train 规划 Release 区域。[dsp_effects.mjs](EngineGenerator/split/dsp_effects.mjs) 提供局部 NZUE 保留关系与常量地址事实。[split.mjs](EngineGenerator/split/split.mjs) 生成 dispatch.c、hot_*.c、part_*.c、sources.cmake、layout.json。部分低层模式仍依赖生成 C 的标签、助手和指令模板。修改模板后检查 Reference 和 Release 的实际输出。 |
+| 切分与优化 | [control_layout.mjs](EngineGenerator/split/control_layout.mjs) 从 CFG 和 Train 规划 20 个 Release 区域。[dsp_effects.mjs](EngineGenerator/split/dsp_effects.mjs) 提供局部 NZUE 保留关系与常量地址事实。[split.mjs](EngineGenerator/split/split.mjs) 为 Release 生成 `region_0.c` 到 `region_19.c`、`dispatch.c`、`sources.cmake` 和 `layout.json`。Reference 使用 `hot_*.c` 和 `part_*.c` 分页。 |
 | 运行时 | [runtime](EngineGenerator/runtime/) 下 snow_aot.h 定义实例状态，dsp_runtime.c 实现寻址、运算和栈等，boot.c 管预算、事件和中断，esai.c 管串口，virus_abi.c 管实例、启动、块渲染和 FIFO，virus_host.h、params.c 管协议。 |
 | 发布 | [depack_analyze.mjs](EngineGenerator/depack_analyze.mjs) 编排追踪、生成、CMake、LLVM PGO、PCM 比较和安装。engine/native/lib/virus_abi.lib 是 Windows 消费端链接对象。engine/validation.json 记录源码、profile、编译器和 PCM 摘要。 |
 
@@ -38,7 +38,7 @@
 
 [pc_hit.mjs](EngineGenerator/pc_hit.mjs) 插桩， [pc_hit.c](EngineGenerator/pc_hit.c) 约每秒合并落盘。训练时的 dispatch 图不等于完整 DSP 控制流图。正常退出让最后一批数据写盘。切换统计批次前保存旧文件。
 
-Release 可把同一原地址槽分到多个区域，也可以把不连续的 PC 放进一个区域。划分使用实际边权、间接分派成本、静态顺序边和 DO 回边偏好，估计访存、复杂控制流与动态变体的编译重量。热点区域单独编译，冷区按重量分配到多个单元。同区直接边跳到标签，常见间接边先核对最多两个预测目标，其他间接边走通用分派。跨原地址槽保留预算与 Host 交接，同槽跨区使用直接续跑入口。单归属地址槽使用直接索引，混合槽再按槽内偏移查归属。新版 profile 优先用于划分，旧 `jump_graph.txt` 只作为老格式的布局提示。
+Release 可把同一原地址槽分到多个区域，也可以把不连续的 PC 放进一个区域。划分从尚未分配的最高权重边开始，按候选 PC 与已入区 PC 的双向累计连接强度逐区扩张。顺序续跑和 DO 相关边获得额外权重。保留单区编译重量上限和 20 个区域，允许各区热度及重量不同。最后只调整未被本区热边固定的边界 PC。每个区域单独编译，按区域内各 PC 的热度选择驻留、循环和间接目标快路径。同区直接边跳到标签，常见间接边先核对最多两个预测目标，其他间接边走通用分派。跨原地址槽保留预算与 Host 交接，同槽跨区使用直接续跑入口。单归属地址槽使用直接索引，混合槽再按槽内偏移查归属。新版 profile 优先用于划分，旧 `jump_graph.txt` 只作为老格式的布局提示。
 
 **`SNOW_PC_HIT_OPTIM` 默认关闭，本次发布保持关闭。** 该实验允许按覆盖情况裁剪 `switch` 入口。开启时，固定 PCM 负载和 bench 均可通过，历史回放仍曾在 `$05DF2F` 和 `$05EFAD` 等已生成 PC 返回 `SNOW_AOT_UNMAPPED`。正常发布保留所有已生成入口。OPC 变体覆盖由另一套 SMC 机制决定。
 
@@ -71,7 +71,7 @@ DSP 一个 24 位字通常由一个 uint32_t 承载。Rn 为当前地址，Nn �
 
 ### 已有优化的范围
 
-- split.mjs 的 addBlockPaths 匹配连续可融合指令，热页长度上限 12，其他页 8，遇入口、分支、未知 helper 等会截断。另有 DO 循环批处理。regions.mjs 负责指令降级、区域寄存器和访存预检，widths.mjs 处理部分 MAC 位宽，ccr.mjs 延迟部分 NZUE 更新。
+- split.mjs 的直线批和 DO 批以 16 KiB 的生成文本估算限制代码复制，遇入口、分支或未知 helper 会截断。Graph 按整个 region 规划，可跨原 512 字槽，跨越时检查预算和 Host 让出。Graph 的选择综合估算转移、固定状态写回和访存检查的收益。regions.mjs 负责指令降级、区域寄存器和访存预检，widths.mjs 处理部分 MAC 位宽，ccr.mjs 延迟部分 NZUE 更新。
 - graphs.mjs 的 planGraphs / emitGraph 有独立入口、预算、分组与退出，graph_ram.mjs 和 native_values.mjs 处理 RAM 与宿主值。布局文件中本次有 11 个 Graph。热点命中、快速路径命中和检查失败后的通用路径都可能抵达同一 DSP PC。
 - 预算不足、模式不符、地址越界、可变操作码、部分执行、异常和中断退出时，PC、预算、寄存器、SR、栈及已提交内存写必须对应同一时刻。snow_exact_* 是精确重试入口。预检失败与执行后失败不能采用相同的回滚量。延迟标志位在被读取和离开区域时要有正确表示。
 - 发布版用 Clang、O3、fast-math、march=native 和 LLVM PGO。生成 C 里的局部变量、状态写回、goto 和 helper 数量不能直接当宿主开销。曾把初始化字段从约 43 降为 10，固定负载 CPU 时间从 8.172s 变为 8.208s，该实验已撤销。目标码中的静态调用点数也不等于动态执行次数。
@@ -84,7 +84,7 @@ DSP 一个 24 位字通常由一个 uint32_t 承载。Rn 为当前地址，Nn �
 # 发布保留所有分派 case。可指定旧版 PCM 文件做发布门槛。
 Remove-Item Env:SNOW_PC_HIT_OPTIM -ErrorAction SilentlyContinue
 $env:SNOW_PCM_BASELINE = (Resolve-Path EngineGenerator/work/region-baseline/published.f32).Path
-powershell -ExecutionPolicy Bypass -File EngineGenerator/depack_analyze.ps1 all 16 10800
+powershell -ExecutionPolicy Bypass -File EngineGenerator/depack_analyze.ps1 all 20 10800
 Remove-Item Env:SNOW_PCM_BASELINE
 powershell -ExecutionPolicy Bypass -File bench/run.ps1 10
 node bench/bench.mjs --audio-seconds 40

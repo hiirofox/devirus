@@ -78,16 +78,24 @@ function successors(node, loop) {
     }))];
 }
 
-const bounds = { minimum: 7, loop: 112, forward: 64, segment: 16 };
+const crossesTimingSlot = (from, to) => (from >>> 9) !== (to >>> 9);
+
+function emittedCost(node) {
+    return [...node.variants.values()].reduce((sum, v) => sum + 120 + (v?.op?.body.length ?? 0), 0);
+}
 
 function reachable(seed, candidates, loop, weight, limit) {
     const selected = new Map();
     const queue = new Map([[seed, weight(seed)]]);
-    while (queue.size && selected.size < limit) {
+    let bytes = 0;
+    while (queue.size) {
         const [pc] = [...queue].reduce((a, b) => a[1] >= b[1] ? a : b);
         queue.delete(pc);
         const node = candidates.get(pc);
         if (!node || selected.has(pc)) continue;
+        const cost = emittedCost(node);
+        if (bytes + cost > limit) continue;
+        bytes += cost;
         selected.set(pc, node);
         for (const next of successors(node, loop)) {
             if (candidates.has(next) && !selected.has(next)) queue.set(next, weight(next, pc));
@@ -105,7 +113,8 @@ function segments(nodes, entrances, loop) {
             if (!nodes.has(target)) continue;
             incoming.set(target, (incoming.get(target) ?? 0) + 1);
             const single = node.variants.size === 1 ? node.variants.values().next().value : undefined;
-            if (!single || single.condition !== undefined || single.boundary !== undefined || target <= pc) leaders.add(target);
+            if (!single || single.condition !== undefined || single.boundary !== undefined || target <= pc ||
+                crossesTimingSlot(pc, target)) leaders.add(target);
         }
     }
     for (const pc of nodes.keys()) if (incoming.get(pc) !== 1) leaders.add(pc);
@@ -115,7 +124,7 @@ function segments(nodes, entrances, loop) {
         if (assigned.has(first)) continue;
         const group = [];
         let pc = first;
-        while (nodes.has(pc) && !assigned.has(pc) && group.length < bounds.segment) {
+        while (nodes.has(pc) && !assigned.has(pc)) {
             const node = nodes.get(pc);
             group.push(node);
             assigned.add(pc);
@@ -222,9 +231,11 @@ function preservesMode({ body }) {
 export function planGraphs(entries, instructions, predecessors, returnPcs, profile, hotEnough) {
     const candidates = new Map();
     const allEntries = new Set(entries.map(({ pc }) => pc));
+    const measured = !!profile?.hits.size;
+    const hits = pc => measured ? (profile.hits.get(pc) ?? 0) : Number(hotEnough(pc, 0));
     for (const entry of entries) {
         const i = instructions.get(entry.pc);
-        if (!i || !hotEnough(i.pc, 0.000002)) continue;
+        if (!i || !hits(i.pc)) continue;
         const bodies = getBodies(entry);
         const patched = !!i.patches;
         const variants = new Map([i, ...(i.patches ?? [])].map(variant => {
@@ -233,51 +244,65 @@ export function planGraphs(entries, instructions, predecessors, returnPcs, profi
         }));
         if ([...variants.values()].some(Boolean)) candidates.set(i.pc, { pc: i.pc, patched, variants });
     }
-    const hits = pc => profile?.hits.get(pc) ?? 0;
-    const weight = (to, from) => profile?.edges.get(`${from}:${to}`) ?? hits(to);
+    const weight = (to, from) => from === undefined ? hits(to) :
+        profile?.edges.get(`${from}:${to}`) ?? (profile?.completeEdges ? 0 : Math.min(hits(to), hits(from)));
+    // Spend a fraction of the region's generated source on duplicate fast
+    // paths. Charge a second copy when the DO RAM version may be emitted.
+    let room = entries.reduce((sum, entry) => sum + entry.rawCode.length, 0) / 8;
+    const codePrice = entries.reduce((sum, entry) => sum + hits(entry.pc), 0) /
+        Math.max(1, entries.reduce((sum, entry) => sum + entry.rawCode.length, 0));
     const options = [];
+    function accept(first, nodes, loop) {
+        if (!nodes.has(first)) return;
+        const entrances = loop ? [...nodes.keys()].filter(pc => pc === first || returnPcs.has(pc) ||
+            (predecessors.get(pc) ?? []).some(from => !nodes.has(from))) : [first];
+        const groups = segments(nodes, entrances, loop);
+        const localIncoming = new Map();
+        let savings = 0;
+        for (const [pc, node] of nodes) for (const dest of successors(node, loop)) {
+            if (!nodes.has(dest)) continue;
+            const variants = [...node.variants.values()];
+            const access = Math.max(0, ...variants.map(v => v?.op?.accesses.length ?? 0));
+            const writes = Math.max(0, ...variants.map(v => (v?.op?.dirty.size ?? 0) + (v?.op?.eaWrites.size ?? 0)));
+            const nextWrites = Math.max(0, ...[...nodes.get(dest).variants.values()].map(v =>
+                (v?.op?.dirty.size ?? 0) + (v?.op?.eaWrites.size ?? 0)));
+            const executions = weight(dest, pc);
+            localIncoming.set(dest, (localIncoming.get(dest) ?? 0) + executions);
+            savings += executions * (1 + access * Number(!!loop) + Math.min(writes, nextWrites) -
+                Number(crossesTimingSlot(pc, dest)));
+        }
+        const bytes = [...nodes.values()].reduce((sum, node) => sum + emittedCost(node), 0) * (loop ? 2 : 1);
+        const entryCost = entrances.reduce((sum, pc) => sum + Math.max(0, hits(pc) - (localIncoming.get(pc) ?? 0)), 0) * 2;
+        if (bytes > room || savings <= entryCost + bytes * codePrice) return;
+        options.push({ first, loop, nodes, entrances, allEntries, groups });
+        room -= bytes;
+        for (const pc of nodes.keys()) candidates.delete(pc);
+    }
 
     const loops = [...instructions.values()].filter(i => i.operation === 'do' &&
-        allEntries.has(i.successors[0]) && allEntries.has(i.loopEnd) &&
-        (i.successors[0] >>> 9) === (i.loopEnd >>> 9) && hotEnough(i.successors[0], 0.00003));
+        allEntries.has(i.successors[0]) && allEntries.has(i.loopEnd) && candidates.has(i.successors[0]));
     for (const i of loops.sort((a, b) => hits(b.successors[0]) - hits(a.successors[0]))) {
         const first = i.successors[0];
         const last = i.loopEnd;
         const loop = { first, last };
-        // Keep the rare arms on the exact page. Their register writes and
-        // worst-case costs then do not constrain the native loop's RAM proof.
-        const floor = hits(first) / 32;
-        const inside = new Map([...candidates].filter(([pc, node]) => pc >= first && pc <= last && hits(pc) >= floor &&
-            [...node.variants.values()].some(variant => variant && (variant.boundary === undefined || variant.boundary === last))));
-        if (![...inside.values()].some(node => [...node.variants.values()].some(v => v?.boundary === last))) continue;
-        const reachableFromHead = reachable(first, inside, loop, weight, bounds.loop);
-        if (reachableFromHead.size < bounds.minimum || ![...reachableFromHead.values()].some(node =>
-            [...node.variants.values()].some(variant => variant?.condition !== undefined))) continue;
-        // Include hot reentries after the exact call/return path in the same
-        // loop frame. A patched call arm may be the only predecessor on input.
-        const nodes = inside.size <= bounds.loop ? inside : reachableFromHead;
-        const entrances = [...nodes.keys()].filter(pc => pc === first || returnPcs.has(pc) ||
-            (predecessors.get(pc) ?? []).some(from => !nodes.has(from)));
-        options.push({ first, loop, nodes, entrances });
-        for (const pc of nodes.keys()) candidates.delete(pc);
-        if (options.length === 4) break;
-    }
-
-    if (profile) {
-        const starts = [...candidates.keys()].filter(pc => hotEnough(pc, 0.00012)).sort((a, b) => hits(b) - hits(a));
-        for (const first of starts) {
-            if (!candidates.has(first)) continue;
-            const eligible = new Map([...candidates].filter(([pc, node]) =>
-                hits(pc) >= hits(first) * 0.025 && ![...node.variants.values()].some(v => v?.boundary !== undefined)));
-            const nodes = reachable(first, eligible, undefined, weight, bounds.forward);
-            if (nodes.size < bounds.minimum || ![...nodes.values()].some(node =>
-                [...node.variants.values()].some(v => v?.condition !== undefined))) continue;
-            options.push({ first, nodes, entrances: [first] });
-            for (const pc of nodes.keys()) candidates.delete(pc);
-            if (options.length >= 6) break;
+        const inside = new Map([...candidates].filter(([pc, node]) => pc >= first && pc <= last &&
+            [...node.variants.values()].some(v => v && (v.boundary === undefined || v.boundary === last))));
+        const nodes = reachable(first, inside, loop, weight, room / 2);
+        if ([...nodes.values()].some(node => [...node.variants.values()].some(v => v?.boundary === last))) {
+            accept(first, nodes, loop);
         }
     }
-    return options.map(option => ({ ...option, allEntries, groups: segments(option.nodes, option.entrances, option.loop) }));
+
+    const forward = new Map([...candidates].filter(([, node]) =>
+        ![...node.variants.values()].some(v => v?.boundary !== undefined)));
+    for (const first of [...forward.keys()].sort((a, b) => hits(b) - hits(a))) {
+        if (!forward.has(first) || room < emittedCost(forward.get(first))) continue;
+        const nodes = reachable(first, forward, undefined, weight, room);
+        const before = options.length;
+        accept(first, nodes);
+        if (options.length !== before) for (const pc of nodes.keys()) forward.delete(pc);
+    }
+    return options;
 }
 
 function hotOpcodes({ nodes, loop, first }, profile) {
@@ -371,11 +396,18 @@ export function emitGraph(graph, exactEntries, profile, directExit) {
         (fromNative ? nativeRetries : retries).add(pc);
         return `snow_exit_pc = ${pc}u; ${charge(cost)}snow_status = -1; goto ${fromNative ? nativeExit : sideExit};`;
     };
-    const leave = (pc, from) => allEntries.has(pc) ? `goto pc${pc};` :
+    const hostExit = 'state->host_exit_pending && !state->irq_depth';
+    const checkpoint = (from, pc, banked, cost) => crossesTimingSlot(from, pc) ?
+        `if (!(snow_left - (${cost})) || (${hostExit})) { ${charge(cost)}${publish(banked)}` +
+        `state->pc = ${pc}u; return snow_left ? SNOW_HOST_YIELD : SNOW_AOT_BUDGET; } ` : '';
+    const leave = (pc, from) => allEntries.has(pc) ?
+        (crossesTimingSlot(from, pc) ? `state->pc = ${pc}u; if (!snow_left) return SNOW_AOT_BUDGET; ` +
+            `if (${hostExit}) return SNOW_HOST_YIELD; ` : '') + `goto pc${pc};` :
         `/* dispatch-from ${from} */ state->pc = ${pc}u; return ${directExit(from, pc) ? 'SNOW_CONTINUE_DIRECT' :
             'snow_left ? SNOW_CONTINUE : SNOW_AOT_BUDGET'};`;
     const edge = (pc, banked, finished, from) => nodes.has(pc) ?
-        `${prefixes?.get(pc) === finished ? '' : charge(finished)}goto ${label(pc, banked)};` :
+        checkpoint(from, pc, banked, finished) +
+            `${prefixes?.get(pc) === finished ? '' : charge(finished)}goto ${label(pc, banked)};` :
         `${charge(finished)}${publish(banked)}${leave(pc, from)}`;
     const body = (variant, pc, cost, terminal, banked) => {
         const fromNative = banked && native;
@@ -419,12 +451,12 @@ export function emitGraph(graph, exactEntries, profile, directExit) {
             payload = payload.replace(/snow_graph_condition\(snow_native_sr, snow_ccr_pending,/g,
                 `snow_graph_condition(snow_native_sr, ${variant.materialize ? '0' : known},`);
         }
-        const code = preflight + statusFlags + payload
+        const code = preflight + statusFlags + '\n' + payload
                 .replace(/\bgoto (unsupported|unmapped);/g, (_, status) => `do { ${exit(status === 'unsupported' ?
                     'SNOW_AOT_UNSUPPORTED' : 'SNOW_AOT_UNMAPPED')} } while (0);`)
                 .replace(/\breturn (\w+);/g, (_, status) => `do { ${exit(status)} } while (0);`);
         if (variant.boundary !== undefined) return code + charge(cost + 1) +
-            '    if (snow_lc > 1u) { --snow_lc; ' + (budgets ?
+            '    if (snow_lc > 1u) { --snow_lc; ' + checkpoint(pc, loop.first, banked, 0) + (budgets ?
                 `if (snow_left < ${budgets.get(loop.first)}u) { ${publish(banked)}${leave(loop.first, pc)} } ` : '') +
             `goto ${label(loop.first, banked)}; }\n` +
             `${publish(banked)}SnowDoBoundary(state, ${loop.last}u); ${leave(loop.last + 1, pc)}`;
@@ -494,7 +526,7 @@ export function emitGraph(graph, exactEntries, profile, directExit) {
     const enter = pc => {
         const frame = loop ? ` && (state->sr & 0x8000u) && state->la == ${loop.last}u && state->lc && ` +
             `(state->sp & 15u) >= 2u && state->sc >= 2u && (state->stack[state->sp & 15u] >> 24) == ${loop.first}u` : '';
-        return `    if (state->instructions_left >= ${Math.max(4, budgets?.get(pc) ?? 0)}u${frame}) { ` +
+        return `    if (state->instructions_left >= ${budgets?.get(pc) ?? 1}u${frame}) { ` +
             (entrances.length > 1 ? `snow_graph_entry = ${pc}u; ` : '') + `goto snow_graph_${first}; }\n`;
     };
     return { code, enter, budgets, ramSlots: ram?.slots ?? 0, fixedMode: !!fixedMode, opcodes, nativeValues: native?.count ?? 0 };

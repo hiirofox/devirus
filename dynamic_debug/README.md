@@ -87,4 +87,4 @@ node dynamic_debug/analyze.mjs --next 'dynamic_debug/err_report_analyze/<上一�
 
 每次 `--next` 读取脚本生成的一个 JSON，复用原始录制，并输出新的报告。Markdown 末尾给出可复制的下一轮命令；旧的纯 Markdown 报告不能直接续跑，可从原始 `.session.log` 或 `.events.txt` 重建首轮。当前支持的链是：**共享物理字 → DMA 通道及完成时刻 → DSR/DDR/DCO/DCR 配置 → DDR 的 MOVEP 操作数 → 附近的寄存器写入**。最后一层仅监视局部寄存器传送和绝对地址读入，不是通用的寄存器数据流分析。故障位置不一致、配置不能解释传输、或没有可靠的探针证据时，不会生成下一步。续跑会校验录制、CFG 和 `boot.c` 的哈希；请使用同一份生成引擎。
 
-可用 `-DSNOW_ENGINE=<绝对路径>` 切换到另一个已生成并 split 的源目录（需 `cfg.json` 及 `hot_*/part_*`）。调试构建不回用 PGO 数据，也不用于性能比较。交互录制时会同步写事件文件，音频表现不应作为实时性能依据。
+可用 `-DSNOW_ENGINE=<绝对路径>` 切换到另一个已生成并 split 的源目录。需要 `cfg.json` 和 `sources.cmake` 所列文件，Release 使用 `region_*.c`，Reference 使用 `hot_*.c` 和 `part_*.c`。调试构建不回用 PGO 数据，也不用于性能比较。交互录制时会同步写事件文件，音频表现不应作为实时性能依据。

@@ -10,21 +10,19 @@ function cost(i) {
     return i ? weight(i) + (i.patches?.reduce((sum, op) => sum + weight(op) + 6, 6) ?? 0) : 2;
 }
 
-export function controlLayout(labels, instructions, profile, dispatchFile, shift, hotSlots) {
-    const owner = new Map();
-    const regions = new Map();
+export function controlLayout(labels, instructions, profile, dispatchFile, shift, count) {
+    const weights = new Map();
     const edges = new Map();
     const addEdge = (from, to) => {
         if (!labels.has(from) || !labels.has(to)) return;
         const key = `${from}:${to}`;
-        if (!edges.has(key)) edges.set(key, { from, to, count: 0, affinity: 0, dynamic: false });
+        if (!edges.has(key)) edges.set(key, { from, to, count: 0, affinity: 0, dynamic: false, continuation: false });
         return edges.get(key);
     };
     const hits = pc => profile?.hits.get(pc) ?? 0;
     const totalHits = [...labels].reduce((sum, pc) => sum + hits(pc), 0);
     for (const pc of labels) {
-        owner.set(pc, pc);
-        regions.set(pc, { pcs: [pc], weight: cost(instructions.get(pc)), hits: hits(pc) });
+        weights.set(pc, cost(instructions.get(pc)));
         const i = instructions.get(pc);
         if (!i) continue;
         for (const v of [i, ...(i.patches ?? [])]) for (const [index, to] of v.successors.entries()) {
@@ -35,6 +33,7 @@ export function controlLayout(labels, instructions, profile, dispatchFile, shift
             // bodies together even in the absence of observations.
             const loop = (v.operation === 'do' && index === 0) || (v.flow === 'next' && to < pc);
             edge.affinity = Math.max(edge.affinity, loop ? 12 : fallthrough ? 5 : 1);
+            edge.continuation ||= fallthrough || loop;
             if (!profile?.completeEdges && !i.patches && v.successors.length === 1 &&
                 ['next', 'jump', 'call'].includes(v.flow) && !v.branch) {
                 edge.count = Math.min(hits(pc), hits(to));
@@ -75,42 +74,22 @@ export function controlLayout(labels, instructions, profile, dispatchFile, shift
             edge.dynamic = true;
         }
     }
-    const limit = 7400;
-    const score = edge => edge.affinity + edge.count * (edge.dynamic ? 2 : 1);
+    const score = edge => edge.affinity + edge.count * (edge.continuation || edge.dynamic ? 2 : 1);
     const ranked = [...edges.values()].sort((a, b) => score(b) - score(a));
-    function merge(a, b, cap) {
-        if (a === b) return false;
-        let first = regions.get(a), second = regions.get(b);
-        if (first.weight + second.weight > cap) return false;
-        if (first.pcs.length < second.pcs.length) {
-            [a, b] = [b, a];
-            [first, second] = [second, first];
-        }
-        for (const pc of second.pcs) owner.set(pc, a);
-        first.pcs.push(...second.pcs);
-        first.weight += second.weight;
-        first.hits += second.hits;
-        regions.delete(b);
-        return true;
-    }
-    for (const { from, to } of ranked) merge(owner.get(from), owner.get(to), limit);
-    // Coalesce small disconnected fragments for compilation. This step has
-    // no bearing on reachability or which case labels have to be emitted.
-    let previous;
-    for (const [id, region] of [...regions].sort((a, b) => Math.min(...a[1].pcs) - Math.min(...b[1].pcs))) {
-        if (previous !== undefined && region.weight < limit / 3 && merge(owner.get(previous), id, limit)) continue;
-        previous = id;
-    }
-    const hot = new Set([...regions].filter(([, region]) => totalHits
-        ? region.hits >= totalHits * 0.002
-        : region.pcs.some(pc => hotSlots.has(pc >>> shift))).map(([id]) => id));
+    const { owner, regions, idealWeight, weightLimit } = partition(weights, ranked, score, hits,
+        Math.min(count, labels.size));
     const targets = new Map();
-    let observedWeight = 0, crossWeight = 0, slotCrossWeight = 0;
-    for (const { from, to, count, affinity, dynamic } of ranked) {
+    let observedWeight = 0, crossWeight = 0, slotCrossWeight = 0, cutEdges = 0, cutCost = 0;
+    const incoming = regions.map(() => new Set());
+    for (const edge of ranked) {
+        const { from, to, count, affinity, dynamic } = edge;
         observedWeight += count;
         if ((from >>> shift) !== (to >>> shift)) slotCrossWeight += count;
         if (owner.get(from) !== owner.get(to)) {
             crossWeight += count;
+            cutEdges++;
+            cutCost += score(edge);
+            incoming[owner.get(to)].add(to);
             continue;
         }
         if (!dynamic || Math.max(count, affinity) < Math.max(10, hits(from) / 32, totalHits / 1000000)) continue;
@@ -118,7 +97,133 @@ export function controlLayout(labels, instructions, profile, dispatchFile, shift
         if (list.length < 2) list.push(to);
         targets.set(from, list);
     }
-    return { owner, hot, targets, regions, stats: { observedWeight, crossWeight, slotCrossWeight,
-        completeEdges: !!profile?.completeEdges,
-        regions: [...regions].map(([id, { pcs, weight, hits }]) => ({ id, pcs: pcs.length, weight, hits, hot: hot.has(id) })) } };
+    const stats = regions.map(({ weight }, id) => ({ id, pcs: 0, weight, hits: 0, incomingPcs: incoming[id].size }));
+    for (const [pc, id] of owner) {
+        stats[id].pcs++;
+        stats[id].hits += hits(pc);
+    }
+    return { owner, targets, stats: { observedWeight, crossWeight, slotCrossWeight, cutEdges, cutCost, idealWeight, weightLimit,
+        completeEdges: !!profile?.completeEdges, regions: stats } };
+}
+
+function partition(weights, edges, score, hits, count) {
+    const owner = new Map();
+    const regions = [];
+    const remaining = new Set(weights.keys());
+    let remainingWeight = [...weights.values()].reduce((sum, weight) => sum + weight, 0);
+    const idealWeight = remainingWeight / count;
+    const largest = [...weights.values()].reduce((max, weight) => Math.max(max, weight), 0);
+    // Only the compiler envelope and the remaining number of files constrain
+    // a hot region. Small synthetic inputs use their actual total weight.
+    const capacity = Math.min(remainingWeight, Math.max(32768, Math.ceil(idealWeight)));
+    // Reserve room for one whole instruction at a packing boundary.
+    const weightLimit = capacity + largest - 1;
+    const observedWeight = edges.reduce((sum, edge) => sum + edge.count, 0);
+    // Static affinities alone are below this floor. With observations, a
+    // frontier link must account for at least five parts per million.
+    const hotFloor = Math.max(13, observedWeight / 200000);
+    const seedPcs = [...remaining].sort((a, b) => hits(b) - hits(a) || a - b);
+    const adjacency = new Map(seedPcs.map(pc => [pc, new Map()]));
+    const seeds = edges.filter(edge => edge.from !== edge.to);
+    for (const edge of seeds) {
+        const { from, to } = edge;
+        for (const [a, b] of [[from, to], [to, from]]) {
+            const neighbors = adjacency.get(a);
+            neighbors.set(b, (neighbors.get(b) ?? 0) + score(edge));
+        }
+    }
+    let nextEdge = 0;
+    let nextPc = 0;
+    for (let id = 0; id < count; ++id) {
+        const later = count - id - 1;
+        const minimum = Math.max(1, remainingWeight - later * capacity);
+        const frontier = new Map();
+        let weight = 0, size = 0;
+        function add(pc) {
+            remaining.delete(pc);
+            owner.set(pc, id);
+            frontier.delete(pc);
+            weight += weights.get(pc);
+            size++;
+            remainingWeight -= weights.get(pc);
+            for (const [target, value] of adjacency.get(pc)) {
+                if (remaining.has(target)) frontier.set(target, (frontier.get(target) ?? 0) + value);
+            }
+        }
+        function bestSeed(limit) {
+            while (nextEdge < seeds.length &&
+                !(remaining.has(seeds[nextEdge].from) && remaining.has(seeds[nextEdge].to))) ++nextEdge;
+            const edge = seeds[nextEdge];
+            if (remaining.size - later >= 2 && edge && weights.get(edge.from) + weights.get(edge.to) <= limit) {
+                return { pcs: [edge.from, edge.to], value: score(edge) };
+            }
+            while (nextPc < seedPcs.length && !remaining.has(seedPcs[nextPc])) ++nextPc;
+            for (let index = nextPc; index < seedPcs.length; ++index) {
+                const pc = seedPcs[index];
+                if (remaining.has(pc) && weights.get(pc) <= limit) return { pcs: [pc], value: 0 };
+            }
+        }
+        const seed = bestSeed(weightLimit);
+        for (const pc of seed.pcs) add(pc);
+        const hot = seed.value >= hotFloor;
+        const cutoff = hot ? hotFloor : 0;
+        const target = hot ? minimum : Math.ceil((remainingWeight + weight) / (later + 1));
+        const ceiling = hot ? weightLimit : target + largest - 1;
+        const limit = Math.min(weightLimit, Math.max(ceiling, minimum + largest - 1));
+        // Grow one region at a time. Frontier scores sum all connections to
+        // its current members. Freeze it when the remaining links turn cold.
+        while (remaining.size > later) {
+            let best, bond = 0;
+            for (const [pc, value] of frontier) {
+                if (value <= bond || weights.get(pc) + weight > limit) continue;
+                best = pc;
+                bond = value;
+            }
+            if (best !== undefined && bond >= cutoff) {
+                add(best);
+                continue;
+            }
+            const fallback = bestSeed(limit - weight);
+            if (!fallback) break;
+            if (weight >= Math.max(minimum, target) &&
+                !(hot && fallback.value >= hotFloor && remaining.size - fallback.pcs.length >= 2 * later)) break;
+            for (const pc of fallback.pcs) add(pc);
+        }
+        regions.push({ weight, size });
+    }
+    if (remaining.size) throw Error('Region packing left unassigned PCs');
+
+    // Smooth cold seams without pulling a PC off an already local hot
+    // path. There is no reward for making compilation weights more equal.
+    for (let pass = 0; pass < 4; ++pass) {
+        let changed = false;
+        for (const pc of seedPcs) {
+            const from = owner.get(pc);
+            const source = regions[from];
+            if (source.size === 1) continue;
+            const bonds = new Map();
+            let protectedEdge = false;
+            for (const [neighbor, value] of adjacency.get(pc)) {
+                const id = owner.get(neighbor);
+                if (id === from && value >= hotFloor) protectedEdge = true;
+                bonds.set(id, (bonds.get(id) ?? 0) + value);
+            }
+            if (protectedEdge) continue;
+            const weight = weights.get(pc);
+            let dest = from, best = bonds.get(from) ?? 0;
+            for (const [id, bond] of bonds) {
+                if (bond <= best || regions[id].weight + weight > weightLimit) continue;
+                [dest, best] = [id, bond];
+            }
+            if (dest === from) continue;
+            owner.set(pc, dest);
+            source.weight -= weight;
+            source.size--;
+            regions[dest].weight += weight;
+            regions[dest].size++;
+            changed = true;
+        }
+        if (!changed) break;
+    }
+    return { owner, regions, idealWeight, weightLimit };
 }
